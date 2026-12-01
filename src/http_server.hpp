@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -38,10 +39,19 @@ public:
     void broadcast_text(const std::string& text);
 
 private:
+    // A web UI on /api/v1/events. broadcast_text() queues each message in `out` and sends what the
+    // socket takes at once, never waiting; `mu` keeps serve() from closing the socket meanwhile.
+    struct WsClient {
+        int fd = -1;
+        std::mutex mu;
+        std::string out;
+        bool closed = false;
+        std::string peer;
+    };
     void accept_loop();
     void serve(int fd);
-    void add_ws(int fd);
-    void drop_ws(int fd);
+    void add_ws(const std::shared_ptr<WsClient>& client);
+    void drop_ws(const std::shared_ptr<WsClient>& client);
 
     int port_ = 0;
     int listen_fd_ = -1;
@@ -49,7 +59,7 @@ private:
     std::atomic<bool> stop_{false};
     std::thread thread_;
     std::mutex ws_mu_;
-    std::vector<int> ws_;
+    std::vector<std::shared_ptr<WsClient>> ws_;
 };
 
 std::string query_get(const std::string& query, const std::string& key);

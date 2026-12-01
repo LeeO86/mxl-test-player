@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <sstream>
 
@@ -105,20 +106,35 @@ void write_all(int fd, const char* p, std::size_t n) {
     }
 }
 
-void send_ws(int fd, const std::string& text) {
-    std::vector<std::uint8_t> frame;
-    frame.push_back(0x81);
-    if (text.size() < 126) frame.push_back(static_cast<std::uint8_t>(text.size()));
-    else if (text.size() <= 65535) {
-        frame.push_back(126);
-        frame.push_back(static_cast<std::uint8_t>((text.size() >> 8) & 0xFF));
-        frame.push_back(static_cast<std::uint8_t>(text.size() & 0xFF));
-    } else {
-        frame.push_back(127);
-        for (int i = 7; i >= 0; --i) frame.push_back(static_cast<std::uint8_t>((text.size() >> (8 * i)) & 0xFF));
+// A web UI that falls this far behind with the ticks is dropped (its UI reconnects).
+constexpr std::size_t kMaxQueuedBytes = 1 << 20;
+
+std::string peer_of(int fd) {
+    sockaddr_in addr{};
+    socklen_t len = sizeof(addr);
+    char text[INET_ADDRSTRLEN] = "?";
+    if (getpeername(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0 && addr.sin_family == AF_INET) {
+        inet_ntop(AF_INET, &addr.sin_addr, text, sizeof(text));
+        return std::string(text) + ":" + std::to_string(ntohs(addr.sin_port));
     }
-    frame.insert(frame.end(), text.begin(), text.end());
-    write_all(fd, reinterpret_cast<char*>(frame.data()), frame.size());
+    return text;
+}
+
+// One WebSocket text frame (server to client, unmasked).
+std::string ws_frame(const std::string& text) {
+    std::string frame;
+    frame.push_back(static_cast<char>(0x81));
+    if (text.size() < 126) frame.push_back(static_cast<char>(text.size()));
+    else if (text.size() <= 65535) {
+        frame.push_back(static_cast<char>(126));
+        frame.push_back(static_cast<char>((text.size() >> 8) & 0xFF));
+        frame.push_back(static_cast<char>(text.size() & 0xFF));
+    } else {
+        frame.push_back(static_cast<char>(127));
+        for (int i = 7; i >= 0; --i) frame.push_back(static_cast<char>((text.size() >> (8 * i)) & 0xFF));
+    }
+    frame += text;
+    return frame;
 }
 
 }  // namespace
@@ -174,7 +190,10 @@ void HttpServer::stop() {
     }
     if (thread_.joinable()) thread_.join();
     std::lock_guard lock(ws_mu_);
-    for (int fd : ws_) close(fd);
+    for (auto& client : ws_) {
+        std::lock_guard client_lock(client->mu);
+        if (!client->closed) shutdown(client->fd, SHUT_RDWR);  // its serve() thread closes it
+    }
     ws_.clear();
 }
 
@@ -189,26 +208,50 @@ void HttpServer::accept_loop() {
     }
 }
 
-void HttpServer::add_ws(int fd) {
+void HttpServer::add_ws(const std::shared_ptr<WsClient>& client) {
     std::lock_guard lock(ws_mu_);
-    ws_.push_back(fd);
+    ws_.push_back(client);
 }
 
-void HttpServer::drop_ws(int fd) {
+void HttpServer::drop_ws(const std::shared_ptr<WsClient>& client) {
     std::lock_guard lock(ws_mu_);
-    ws_.erase(std::remove(ws_.begin(), ws_.end(), fd), ws_.end());
+    ws_.erase(std::remove(ws_.begin(), ws_.end(), client), ws_.end());
 }
 
 void HttpServer::broadcast_text(const std::string& text) {
-    std::vector<int> dead;
-    std::lock_guard lock(ws_mu_);
-    for (int fd : ws_) {
-        send_ws(fd, text);
+    const std::string frame = ws_frame(text);
+    std::vector<std::shared_ptr<WsClient>> clients;
+    {
+        std::lock_guard lock(ws_mu_);
+        clients = ws_;
     }
-    (void)dead;
+    // Never wait for a client: each message is queued and sent as far as the socket takes it now;
+    // the rest goes with the next tick. Before, one browser that stopped reading (asleep, a frozen
+    // tab, a slow link) blocked this thread and the meters of every other UI stopped.
+    for (auto& client : clients) {
+        std::lock_guard lock(client->mu);
+        if (client->closed) continue;
+        if (client->out.size() + frame.size() > kMaxQueuedBytes) {
+            log_warn("websocket client " + client->peer + " dropped: " + std::to_string(client->out.size()) + " bytes not taken");
+            client->out.clear();
+            shutdown(client->fd, SHUT_RDWR);  // its serve() thread sees the end and closes it
+            client->closed = true;
+            continue;
+        }
+        client->out += frame;
+        while (!client->out.empty()) {
+            const ssize_t n = ::send(client->fd, client->out.data(), client->out.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;  // the socket is full (EAGAIN) or gone: keep the rest or let serve() end it
+            client->out.erase(0, static_cast<std::size_t>(n));
+        }
+    }
 }
 
 void HttpServer::serve(int fd) {
+    // A client that stops reading its answer holds this thread 2 s at most.
+    timeval timeout{2, 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     std::string header;
     char buf[4096];
     while (header.find("\r\n\r\n") == std::string::npos) {
@@ -262,14 +305,19 @@ void HttpServer::serve(int fd) {
         std::string resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
                            ws_accept(key) + "\r\n\r\n";
         write_all(fd, resp.data(), resp.size());
-        add_ws(fd);
+        auto client = std::make_shared<WsClient>();
+        client->fd = fd;
+        client->peer = peer_of(fd);
+        add_ws(client);
         // Drain client frames until the socket closes. Payloads are ignored; the UI is push-only.
         std::vector<char> tmp(4096);
         while (!stop_) {
             const ssize_t n = recv(fd, tmp.data(), tmp.size(), 0);
             if (n <= 0) break;
         }
-        drop_ws(fd);
+        drop_ws(client);
+        std::lock_guard lock(client->mu);  // not while broadcast_text() sends to it
+        client->closed = true;
         close(fd);
         return;
     }
