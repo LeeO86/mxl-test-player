@@ -4,6 +4,7 @@
 #include "conform.hpp"
 #include "decode.hpp"
 #include "format.hpp"
+#include "http_server.hpp"
 #include "ids.hpp"
 #include "media.hpp"
 #include "motion.hpp"
@@ -34,7 +35,13 @@
 #include <tuple>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <unistd.h>
+
+#include <atomic>
+#include <future>
 
 using namespace mtp;
 
@@ -1536,4 +1543,96 @@ TEST_CASE("a format change deletes the old flow and keeps the sender") {
     CHECK(no_anc[0] == std::make_pair(std::string("senders"), v210.data_sender.str()));
     CHECK(no_anc[1] == std::make_pair(std::string("flows"), v210.data_flow.str()));
     CHECK(no_anc[2] == std::make_pair(std::string("sources"), v210.data_source.str()));
+}
+
+namespace {
+// A client of the test server on 127.0.0.1:port, with a small receive buffer.
+int connect_local(int port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    const int small = 4096;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+// Opens /api/v1/events; true when the server answered 101.
+bool upgrade_events(int fd) {
+    const std::string req = "GET /api/v1/events HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    if (::send(fd, req.data(), req.size(), 0) != static_cast<ssize_t>(req.size())) return false;
+    std::string got;
+    char buf[512];
+    while (got.find("\r\n\r\n") == std::string::npos) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) return false;
+        got.append(buf, buf + n);
+    }
+    return got.rfind("HTTP/1.1 101", 0) == 0;
+}
+}  // namespace
+
+TEST_CASE("a web UI that does not read never blocks the ticks or other clients") {
+    const int port = 18297;
+    HttpServer server;
+    server.start(port, [](const HttpRequest&, HttpResponse& res) { res.set_text("{\"ok\":true}"); });
+    const int stuck = connect_local(port);
+    REQUIRE(stuck >= 0);
+    REQUIRE(upgrade_events(stuck));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // 12 MB of ticks to a client that reads nothing. Before, the send blocked for good and held the
+    // client list, so no other UI got ticks and no new UI could connect.
+    const std::string tick(256 * 1024, 'x');
+    auto done = std::async(std::launch::async, [&] {
+        for (int i = 0; i < 48; ++i) server.broadcast_text(tick);
+    });
+    const bool finished = done.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    CHECK(finished);
+    // A new UI still connects and gets the next tick.
+    const int fresh = connect_local(port);
+    REQUIRE(fresh >= 0);
+    CHECK(upgrade_events(fresh));
+    if (finished) {
+        // The server adds the UI to its list just after the 101, so tick a few times.
+        char buf[64];
+        timeval tv{0, 50000};
+        ::setsockopt(fresh, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        bool got = false;
+        for (int i = 0; i < 40 && !got; ++i) {
+            server.broadcast_text("{\"type\":\"tick\"}");
+            got = ::recv(fresh, buf, sizeof(buf), 0) > 0;
+        }
+        CHECK(got);
+    }
+    ::close(stuck);  // also lets a blocked send of the old code return
+    ::close(fresh);
+    if (!finished) done.wait();
+    server.stop();
+}
+
+TEST_CASE("stopping the server waits for its connection threads") {
+    // Before, stop() woke the web UI threads and returned; a thread then locked a mutex of the
+    // destroyed server and the program crashed (std::system_error) at exit.
+    const int port = 18298;
+    for (int round = 0; round < 50; ++round) {
+        int ui = -1;
+        int idle = -1;
+        {
+            HttpServer server;
+            server.start(port, [](const HttpRequest&, HttpResponse& res) { res.set_text("{\"ok\":true}"); });
+            ui = connect_local(port);
+            REQUIRE(ui >= 0);
+            REQUIRE(upgrade_events(ui));
+            idle = connect_local(port);  // connected, sends no request
+            REQUIRE(idle >= 0);
+        }  // the destructor stops the server here
+        ::close(ui);
+        ::close(idle);
+    }
 }
