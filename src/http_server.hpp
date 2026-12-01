@@ -1,11 +1,13 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -50,6 +52,7 @@ private:
     };
     void accept_loop();
     void serve(int fd);
+    void end_conn(int fd);
     void add_ws(const std::shared_ptr<WsClient>& client);
     void drop_ws(const std::shared_ptr<WsClient>& client);
 
@@ -58,6 +61,11 @@ private:
     Handler handler_;
     std::atomic<bool> stop_{false};
     std::thread thread_;
+    // Open connections, one serve() thread each. stop() wakes them all and waits until the set is
+    // empty, so no thread uses this object after stop().
+    std::mutex conns_mu_;
+    std::condition_variable conns_cv_;
+    std::set<int> conns_;
     std::mutex ws_mu_;
     std::vector<std::shared_ptr<WsClient>> ws_;
 };

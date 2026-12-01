@@ -1,11 +1,12 @@
 # Changelog
 
-## 1.3.4 (2026-12-01)
+## 1.3.4 (2026-12-02)
 
 ### Fixes
 
 - **One web UI that stops reading no longer freezes the others.** The UI's live updates (meters, job progress, 10 a second on `/api/v1/events`) were sent with blocking writes while the list of open UIs was locked. A browser that stopped reading but kept the connection (a laptop asleep, a frozen tab, a slow link) blocked that thread: every other UI stopped getting updates and a newly opened UI could not connect until that browser read again or TCP gave up (minutes). Now each UI has its own queue and gets only what its connection takes at once; a UI that falls more than 1 MB behind is disconnected (log line `websocket client <address> dropped`) and reconnects. Normal HTTP answers give up after 2 s on a client that stops reading. `/livez` and `/metrics` were not affected (each request has its own thread).
-- New tests: a unit test with a WebSocket client that never reads (the ticks keep going, a new UI connects), and `tests/integration/slow_ui.py` (CI): 30 s with a stuck UI, `/livez` and `/metrics` under 100 ms, the other UIs keep their ticks.
+- **Stopping the player waits for its web connections.** Stopping the web server woke the threads of open UIs and returned at once; such a thread could then use the server after it was gone and crash the program on exit. Now the server wakes every open connection (UIs and half-sent requests) and waits until their threads have ended.
+- New tests: a unit test with a WebSocket client that never reads (the ticks keep going, a new UI connects), a unit test that stops the server 50 times with an open UI and an idle connection, and `tests/integration/slow_ui.py` (CI): 30 s with a stuck UI, `/livez` and `/metrics` under 100 ms, the other UIs keep their ticks.
 
 ## 1.3.3 (2026-11-18)
 

@@ -1615,3 +1615,24 @@ TEST_CASE("a web UI that does not read never blocks the ticks or other clients")
     if (!finished) done.wait();
     server.stop();
 }
+
+TEST_CASE("stopping the server waits for its connection threads") {
+    // Before, stop() woke the web UI threads and returned; a thread then locked a mutex of the
+    // destroyed server and the program crashed (std::system_error) at exit.
+    const int port = 18298;
+    for (int round = 0; round < 50; ++round) {
+        int ui = -1;
+        int idle = -1;
+        {
+            HttpServer server;
+            server.start(port, [](const HttpRequest&, HttpResponse& res) { res.set_text("{\"ok\":true}"); });
+            ui = connect_local(port);
+            REQUIRE(ui >= 0);
+            REQUIRE(upgrade_events(ui));
+            idle = connect_local(port);  // connected, sends no request
+            REQUIRE(idle >= 0);
+        }  // the destructor stops the server here
+        ::close(ui);
+        ::close(idle);
+    }
+}

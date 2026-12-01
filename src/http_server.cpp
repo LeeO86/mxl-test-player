@@ -189,12 +189,22 @@ void HttpServer::stop() {
         listen_fd_ = -1;
     }
     if (thread_.joinable()) thread_.join();
-    std::lock_guard lock(ws_mu_);
-    for (auto& client : ws_) {
-        std::lock_guard client_lock(client->mu);
-        if (!client->closed) shutdown(client->fd, SHUT_RDWR);  // its serve() thread closes it
+    // Wake every serve() thread (web UIs and requests still waiting for data) and wait until all
+    // have ended: until then they use this object's locks and handler.
+    std::unique_lock lock(conns_mu_);
+    for (int fd : conns_) shutdown(fd, SHUT_RDWR);  // its serve() thread closes it
+    conns_cv_.wait(lock, [this] { return conns_.empty(); });
+}
+
+// The end of a connection: forget it, then close it. In this order stop() never shuts down a
+// number that was closed and handed out again.
+void HttpServer::end_conn(int fd) {
+    {
+        std::lock_guard lock(conns_mu_);
+        conns_.erase(fd);
+        conns_cv_.notify_all();
     }
-    ws_.clear();
+    close(fd);
 }
 
 void HttpServer::accept_loop() {
@@ -203,6 +213,10 @@ void HttpServer::accept_loop() {
         if (fd < 0) {
             if (stop_) break;
             continue;
+        }
+        {
+            std::lock_guard lock(conns_mu_);
+            conns_.insert(fd);
         }
         std::thread(&HttpServer::serve, this, fd).detach();
     }
@@ -257,12 +271,12 @@ void HttpServer::serve(int fd) {
     while (header.find("\r\n\r\n") == std::string::npos) {
         const ssize_t n = recv(fd, buf, sizeof(buf), 0);
         if (n <= 0) {
-            close(fd);
+            end_conn(fd);
             return;
         }
         header.append(buf, buf + n);
         if (header.size() > 1024 * 1024) {
-            close(fd);
+            end_conn(fd);
             return;
         }
     }
@@ -278,7 +292,7 @@ void HttpServer::serve(int fd) {
         auto sp1 = reqline.find(' ');
         auto sp2 = reqline.find(' ', sp1 == std::string::npos ? 0 : sp1 + 1);
         if (sp1 == std::string::npos || sp2 == std::string::npos) {
-            close(fd);
+            end_conn(fd);
             return;
         }
         req.method = reqline.substr(0, sp1);
@@ -318,7 +332,7 @@ void HttpServer::serve(int fd) {
         drop_ws(client);
         std::lock_guard lock(client->mu);  // not while broadcast_text() sends to it
         client->closed = true;
-        close(fd);
+        end_conn(fd);
         return;
     }
     std::size_t content_length = 0;
@@ -326,7 +340,7 @@ void HttpServer::serve(int fd) {
     if (content_length > (64ull << 20)) {
         const char* msg = "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
         write_all(fd, msg, std::strlen(msg));
-        close(fd);
+        end_conn(fd);
         return;
     }
     req.body.assign(rest.begin(), rest.end());
@@ -366,7 +380,7 @@ void HttpServer::serve(int fd) {
     const auto hdr = os.str();
     write_all(fd, hdr.data(), hdr.size());
     if (!res.body.empty()) write_all(fd, reinterpret_cast<char*>(res.body.data()), res.body.size());
-    close(fd);
+    end_conn(fd);
 }
 
 }  // namespace mtp
