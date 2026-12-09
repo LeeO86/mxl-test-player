@@ -394,6 +394,15 @@ TEST_CASE("importing the same file again keeps one library item") {
     std::filesystem::remove_all(dir);
 }
 
+TEST_CASE("ffmpeg's progress report gives the seconds written") {
+    CHECK(ffmpeg_out_time_s("out_time_us=2500000") == doctest::Approx(2.5));
+    CHECK(ffmpeg_out_time_s("out_time_ms=2500000") == doctest::Approx(2.5));  // microseconds as well
+    CHECK(ffmpeg_out_time_s("out_time_us=N/A") < 0);
+    CHECK(ffmpeg_out_time_s("out_time=00:00:02.500000") < 0);
+    CHECK(ffmpeg_out_time_s("progress=continue") < 0);
+    CHECK(ffmpeg_out_time_s("") < 0);
+}
+
 TEST_CASE("the library loses no item: a bad index entry, a stale or broken index.json, a read-only index.json") {
     namespace fs = std::filesystem;
     const auto dir = fs::temp_directory_path() / ("mtp-library-index-" + std::to_string(::getpid()));

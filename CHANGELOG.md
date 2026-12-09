@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **A running conversion shows its progress.** A job in `/api/v1/jobs` (and its bar in the Library tab) stayed at 0 % until it was done, because ffmpeg ran without a progress report and nothing passed one on. ffmpeg now writes `-progress` to its stdout (every 0.5 s); the video transcode fills the job's `progress` up to 0.9 against the source's duration, the audio steps it to 0.95, and a finished job is 1. With `-nostats` the conversion log on a failure holds ffmpeg's messages instead of hundreds of status lines.
+- New tests: a unit test for reading ffmpeg's report and `tests/integration/convert_progress.py` (CI): a 4 s clip converted to 1080p50 with one thread reports values between 0 and 1 that only go up, and 1 when done.
+
 ## 1.3.4 (2026-12-02)
 
 ### Fixes

@@ -30,3 +30,4 @@ jobs:
           python3 tests/integration/stale_sender.py
           python3 tests/integration/keying.py
           python3 tests/integration/slow_ui.py
+          python3 tests/integration/convert_progress.py
