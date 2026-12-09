@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -571,6 +572,24 @@ void Library::worker() {
     }
 }
 
+double ffmpeg_out_time_s(std::string_view line) {
+    for (const std::string_view key : {"out_time_us=", "out_time_ms="}) {
+        if (line.substr(0, key.size()) != key) continue;
+        const std::string value(line.substr(key.size()));
+        char* end = nullptr;
+        const long long us = std::strtoll(value.c_str(), &end, 10);
+        if (end == value.c_str() || us < 0) return -1;  // N/A before the first frame
+        return static_cast<double>(us) / 1e6;
+    }
+    return -1;
+}
+
+void Library::set_progress(const std::string& job_id, double progress) {
+    std::lock_guard lock(mu_);
+    for (auto& j : jobs_)
+        if (j.id == job_id) j.progress = progress;
+}
+
 bool Library::convert_one(LibraryItem& item, const VideoFormat& format, ConvertJob& job) {
     try {
         const auto dir = fs::path(item_dir(item.id));
@@ -773,15 +792,16 @@ bool Library::convert_one(LibraryItem& item, const VideoFormat& format, ConvertJ
         // PLAYER_CONVERT_THREADS for the decoder, the filters and the encoder: an ffmpeg with a
         // thread per host core used the pod's whole CPU limit, and the outputs underran.
         const std::string threads = std::to_string(cfg_.convert_threads);
-        auto pr = run_process({"ffmpeg", "-hide_banner", "-y", "-threads", threads, "-i", original.string(), "-an", "-vf", vf, "-filter_threads",
-                               threads, "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le", "-threads", threads, video_only.string()},
+        // The video takes nearly all of the time: it fills the job's progress up to 90 %, from
+        // ffmpeg's -progress report (every 0.5 s) against the source's duration.
+        const double duration_s = item.original.value("duration", 0.0);
+        auto pr = run_process({"ffmpeg", "-hide_banner", "-nostats", "-progress", "pipe:1", "-y", "-threads", threads, "-i", original.string(),
+                               "-an", "-vf", vf, "-filter_threads", threads, "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le",
+                               "-threads", threads, video_only.string()},
                               [&](std::string_view line) {
-                                  auto s = std::string(line);
-                                  if (s.rfind("out_time_ms=", 0) == 0) {
-                                      // progress is informational
-                                  }
+                                  const double t = ffmpeg_out_time_s(line);
+                                  if (t >= 0 && duration_s > 0) set_progress(job.id, 0.9 * std::clamp(t / duration_s, 0.0, 1.0));
                               });
-        // ffmpeg writes progress to stdout only with -progress. Parse stderr for errors.
         if (pr.code != 0) {
             job.error = "video transcode failed";
             item.conversions[format.name] = json{{"status", "failed"}, {"error", job.error}, {"log", pr.output}};
@@ -805,6 +825,7 @@ bool Library::convert_one(LibraryItem& item, const VideoFormat& format, ConvertJ
             std::ifstream in(raw, std::ios::binary);
             in.read(reinterpret_cast<char*>(src_audio.data()), static_cast<std::streamsize>(bytes));
         }
+        set_progress(job.id, 0.95);
         const auto probed = probe_json(video_only.string());
         std::int64_t frames = 0;
         for (const auto& st : probed.value("streams", json::array())) {
