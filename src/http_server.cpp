@@ -364,7 +364,9 @@ void HttpServer::serve(int fd) {
     else if (res.status == 404) status_text = "Not Found";
     else if (res.status == 405) status_text = "Method Not Allowed";
     else if (res.status == 409) status_text = "Conflict";
+    else if (res.status == 413) status_text = "Payload Too Large";
     else if (res.status == 500) status_text = "Error";
+    else if (res.status == 507) status_text = "Insufficient Storage";
     std::ostringstream os;
     os << "HTTP/1.1 " << res.status << " " << status_text << "\r\n";
     os << "Content-Type: " << res.content_type << "\r\n";

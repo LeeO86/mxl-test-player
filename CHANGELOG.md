@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixes
+
+- **No more audio gaps at 59.94, 29.97 and 1080i29.97.** The player wrote its audio with the index of the first sample; MXL wants the index after the last one. At these rates a video grain carries 800 or 801 (1601 or 1602) samples, so blocks overlapped by one sample and MXL refused them: one block in five was missing (two in five at 29.97p), and `underruns_total` counted up. The other rates had no gaps.
+- **Audio is no longer one video grain early.** The same wrong index put every audio block one grain before its picture, at every format: 20 ms at 50p and 1080i25, 40 ms at 25p. **If a receiver was set up with a fixed audio delay against this player, check that delay again.**
+- **The flash and the beep of the A/V sync pattern are on the same frame.** The flash counted from the moment the pattern was selected, the beep from the grain index, so they were up to half a second apart, different after every take. Both now count from the grain index (TAI). The audio signal `sync_beep` (preset *A/V sync*) beeps once per second; it was a nearly continuous tone.
+- **A flow or the whole output domain that is removed from outside is created again** within about half a second, with the same ids, and logged (`WARN flow <id> was removed from outside: created again`). Before, the player went on writing into the deleted files and no reader found the flow until a restart. A flow that cannot be opened is also tried again.
+- **Security: the web port no longer gives out or writes files outside its folders.** This concerns the path of a request and the name of an upload. Update players whose web port is reachable by others.
+- An upload is refused when it has more bytes than announced (413), when it is not complete (400), or when the library volume is full (507). Before, a cut-off file became a library item.
+- `PATCH /api/v1/outputs/{n}` checks all settings before it takes one over, and refuses `audio_channels` outside 2 to 64. With 0 the audio flow disappeared but was still announced.
+- New test `tests/integration/flows.py` (CI) for all of these.
+
 ## 1.3.4 (2026-12-02)
 
 ### Fixes

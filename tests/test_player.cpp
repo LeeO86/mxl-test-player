@@ -930,6 +930,15 @@ TEST_CASE("cached still patterns match a fresh render") {
     CHECK(fnv1a64(buf.data(), buf.size()) != z0);
 }
 
+TEST_CASE("the sync beep signal beeps on the sync frame only") {
+    const auto prog = make_uniform_program(2, AudioSignal::SyncBeep, 1000, -18);
+    std::vector<float> audio(2 * 960, 1.f);
+    render_audio(prog, 960, 960, false, audio.data());
+    CHECK(std::all_of(audio.begin(), audio.end(), [](float v) { return v == 0.f; }));
+    render_audio(prog, 0, 960, true, audio.data());
+    CHECK(goertzel_amplitude(audio.data() + 960, 960, 1000.0, 48000.0) > 0.05);
+}
+
 TEST_CASE("av sync flash lines up with beep sample index") {
     const Rational rate{50, 1};
     int flashes = 0;

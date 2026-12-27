@@ -125,7 +125,8 @@ overlays beyond §5.4, scheduling by time of day.
   wrong field order or wrong deinterlacing is immediately visible.
 - **A/V sync pattern**: a white flash (full frame or marker) exactly on the frames
   where the audio carries a beep (§5.2), once per second by default; offset
-  measurable in frames and ms.
+  measurable in frames and ms. Both count from the grain index (TAI), so all outputs
+  of one format flash at the same time, whenever the pattern was selected.
 - Patterns are generated at the output format natively (no scaling) and cached
   per format. A pattern that does not move is rendered by the output's loader thread
   when it is selected (1.3.0), never by the real-time writer; moving patterns are
@@ -401,6 +402,8 @@ is kept (configurable retention) so changing the platform format later is possib
   `options.json` are written when the directory is created and are not rewritten
   on later starts. A different id already in `domain_def.json` is logged
   (`domain_id_mismatch`) and kept, not overwritten; NMOS announces that id.
+- A flow, or the whole domain, that is removed from outside is created again with the same
+  ids within about half a second (checked every 500 ms).
 - There are no receivers. IS-05 applies to senders: a staged PATCH with
   `master_enable` and `activate_immediate` starts or stops that flow.
   `master_enable: false` stops writing. The active enable flags are restored

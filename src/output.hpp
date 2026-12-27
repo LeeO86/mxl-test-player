@@ -118,6 +118,9 @@ private:
     };
     static FlowDefs flow_defs(const OutputIds& ids, const OutputConfig& cfg, const VideoFormat& fmt);
     void reopen(const OutputConfig& cfg, const VideoFormat& fmt);
+    // Opens every flow of the output that is not open or whose files are gone; the others go on.
+    void restore_flows(const OutputConfig& cfg, const VideoFormat& fmt);
+    bool flows_present(const OutputConfig& cfg) const;
     AudioProgram program_for(const SourceDesc& src, int channels) const;
     Media load_media(const SourceDesc& src, const VideoFormat& fmt) const;
     Media load_animation(const LibraryItem& item, const std::filesystem::path& dir, const VideoFormat& fmt) const;
@@ -182,6 +185,7 @@ private:
 
     MxlFlow video_, audio_, data_, key_;
     bool flows_open_ = false;
+    std::string flow_error_;  // the last one logged
 
     struct Sprite {
         std::string id;

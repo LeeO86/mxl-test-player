@@ -477,16 +477,29 @@ void Output::reopen(const OutputConfig& cfg, const VideoFormat& fmt) {
         flows_open_ = false;
     }
     ids_ = derive_output_ids(node_, index_, fmt, cfg.audio_channels, cfg.key_mode == KeyMode::V210a);
+    restore_flows(cfg, fmt);
+    flows_open_ = true;
+}
+
+bool Output::flows_present(const OutputConfig& cfg) const {
+    return video_.present() && audio_.present() && (!cfg.anc || data_.present()) && (cfg.key_mode != KeyMode::FillKey || key_.present());
+}
+
+void Output::restore_flows(const OutputConfig& cfg, const VideoFormat& fmt) {
     const auto defs = flow_defs(ids_, cfg, fmt);
-    try {
-        video_.open(mxl_, defs.video);
-        audio_.open(mxl_, defs.audio);
-        if (!defs.data.empty()) data_.open(mxl_, defs.data);
-        if (!defs.key.empty()) key_.open(mxl_, defs.key);
-        flows_open_ = true;
-    } catch (const std::exception& ex) {
-        log_error(std::string("flow open failed: ") + ex.what());
+    std::string error;
+    for (const auto& [flow, def] : {std::pair{&video_, &defs.video}, {&audio_, &defs.audio}, {&data_, &defs.data}, {&key_, &defs.key}}) {
+        if (def->empty() || flow->present()) continue;
+        if (flow->active()) log_warn("flow " + flow->id() + " was removed from outside: created again");
+        try {
+            mxl_.restore_domain();
+            flow->open(mxl_, *def);
+        } catch (const std::exception& ex) {
+            error = std::string("flow open failed: ") + ex.what();
+        }
     }
+    if (!error.empty() && error != flow_error_) log_error(error);  // tried again, logged once
+    flow_error_ = error;
 }
 
 // The writer's side of the decode-ahead: frame `frame` of `media`, or null while it is not decoded
@@ -664,6 +677,7 @@ void Output::writer_main() {
     std::unordered_map<const std::uint8_t*, SlotState> key_slots;
     std::vector<DrawnRect> drawn;
     bool stream_held = false;
+    auto next_flow_check = std::chrono::steady_clock::now();
     while (!stop_) {
         OutputConfig cfg;
         SourceDesc src;
@@ -695,6 +709,15 @@ void Output::writer_main() {
             }
             reader.close();
             reader_path.clear();
+        } else if (std::chrono::steady_clock::now() >= next_flow_check) {
+            // Files removed from the domain while the writer still holds them: every reader has lost
+            // the flow, and MXL reports nothing. The new files are new slots.
+            next_flow_check = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            if (!flows_present(cfg)) {
+                restore_flows(cfg, fmt);
+                fill_slots.clear();
+                key_slots.clear();
+            }
         }
         auto media = published_.load();
         if (!media) media = std::make_shared<const Media>();
@@ -875,7 +898,8 @@ void Output::writer_main() {
                 // Each field of an interlaced grain is sampled at its own time: moving patterns
                 // advance between the first and the second field.
                 req.field = field;
-                req.flash = (src.sync_beep || src.pattern == "av_sync") && is_sync_frame(req.frame_index, fmt.frame_rate);
+                // On the frame of the beep (below): both count from the grain index, not from the start of the source.
+                req.flash = (src.sync_beep || src.pattern == "av_sync") && is_sync_frame(abs_frame, fmt.frame_rate);
                 // A moving pattern is rendered per grain. Any other is the loader's frame; until the
                 // loader has it (a few ms after a switch) the last pattern stays, or black.
                 if (pattern_moves(req.pattern)) {
@@ -1084,8 +1108,9 @@ void Output::writer_main() {
         const bool silence = idle || (transport == "pause" && cfg.pause_audio == PauseAudio::Silence) ||
                              (src.type == "still" && src.audio == "silence");
         if (!silence && (src.type == "pattern" || transport == "pause")) {
-            const bool flash = (src.sync_beep || src.pattern == "av_sync") && is_sync_frame(abs_frame, fmt.frame_rate) && field <= 0;
-            render_audio(program_for(src, channels), sample_index, static_cast<int>(count), flash, planar.data());
+            const auto program = program_for(src, channels);
+            const bool beep = program.sync_beep && is_sync_frame(abs_frame, fmt.frame_rate) && field <= 0;
+            render_audio(program, sample_index, static_cast<int>(count), beep, planar.data());
         } else if (!silence && media->ram && media->clip.channels > 0 && media->clip.audio_samples > 0) {
             const Rational fr = fmt.frame_rate;
             const std::uint64_t base = samples_until_grain(static_cast<std::uint64_t>(std::max<std::int64_t>(0, media_frame)), fr);
@@ -1292,39 +1317,46 @@ void Output::patch(const nlohmann::json& body) {
     {
     std::lock_guard lock(mu_);
     bool reopen = false;
+    // Taken over as a whole, once every value is known to be valid.
+    OutputConfig next = cfg_;
+    VideoFormat next_fmt = fmt_;
     if (body.contains("label")) {
-        cfg_.label = body.at("label").get<std::string>();
+        next.label = body.at("label").get<std::string>();
         reopen = true;
     }
     if (body.contains("format")) {
-        cfg_.format = body.at("format").get<std::string>();
-        auto f = parse_format(cfg_.format);
+        next.format = body.at("format").get<std::string>();
+        auto f = parse_format(next.format);
         if (!f) throw Error("invalid format");
-        fmt_ = *f;
+        next_fmt = *f;
         reopen = true;
     }
     if (body.contains("audio_channels")) {
-        cfg_.audio_channels = body.at("audio_channels").get<int>();
+        next.audio_channels = body.at("audio_channels").get<int>();
+        if (next.audio_channels < 2 || next.audio_channels > 64) throw Error("audio_channels must be 2..64");
         reopen = true;
     }
     if (body.contains("key_mode")) {
-        cfg_.key_mode = parse_key_mode(body.at("key_mode").get<std::string>());
+        next.key_mode = parse_key_mode(body.at("key_mode").get<std::string>());
         reopen = true;
     }
     if (body.contains("anc")) {
-        cfg_.anc = body.at("anc").get<bool>();
+        next.anc = body.at("anc").get<bool>();
         reopen = true;
     }
-    if (body.contains("tc_source")) cfg_.tc_source = parse_tc_source(body.at("tc_source").get<std::string>());
-    if (body.contains("drop_frame")) cfg_.drop_frame = body.at("drop_frame").get<bool>();
-    if (body.contains("atc")) cfg_.atc = parse_atc_kind(body.at("atc").get<std::string>());
-    if (body.contains("loop")) loop_ = cfg_.loop = body.at("loop").get<bool>();
+    if (body.contains("tc_source")) next.tc_source = parse_tc_source(body.at("tc_source").get<std::string>());
+    if (body.contains("drop_frame")) next.drop_frame = body.at("drop_frame").get<bool>();
+    if (body.contains("atc")) next.atc = parse_atc_kind(body.at("atc").get<std::string>());
+    if (body.contains("loop")) next.loop = body.at("loop").get<bool>();
     if (body.contains("pause_audio")) {
         const auto s = body.at("pause_audio").get<std::string>();
-        cfg_.pause_audio = (s == "hold" || s == "hold_tone") ? PauseAudio::HoldTone : PauseAudio::Silence;
+        next.pause_audio = (s == "hold" || s == "hold_tone") ? PauseAudio::HoldTone : PauseAudio::Silence;
     }
-    if (body.contains("idle_key")) cfg_.idle_key = body.at("idle_key").get<std::string>() == "transparent" ? IdleKey::Transparent : IdleKey::Opaque;
-    if (body.contains("burnin")) cfg_.burnin = burnin_from_json(body.at("burnin"));
+    if (body.contains("idle_key")) next.idle_key = body.at("idle_key").get<std::string>() == "transparent" ? IdleKey::Transparent : IdleKey::Opaque;
+    if (body.contains("burnin")) next.burnin = burnin_from_json(body.at("burnin"));
+    cfg_ = next;
+    fmt_ = next_fmt;
+    loop_ = next.loop;
     // IS-05 master_enable of this output's senders, as PATCH .../staged on NMOS_PORT sets it.
     if (body.contains("master_video")) master_v_ = body.at("master_video").get<bool>();
     if (body.contains("master_audio")) master_a_ = body.at("master_audio").get<bool>();

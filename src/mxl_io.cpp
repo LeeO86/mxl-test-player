@@ -85,6 +85,7 @@ MxlSession::~MxlSession() { close(); }
 void MxlSession::open(const std::string& domain_dir, const std::string& domain_id, std::uint64_t history_duration_ns) {
     close();
     domain_ = domain_dir;
+    history_duration_ns_ = history_duration_ns;
     domain_id_ = ensure_output_domain(domain_, domain_id, history_duration_ns);
     instance_ = mxlCreateInstance(domain_.c_str(), nullptr);
     if (!instance_) throw Error("mxlCreateInstance failed for " + domain_);
@@ -101,6 +102,13 @@ void MxlSession::close() {
         mxlDestroyInstance(static_cast<mxlInstance>(instance_));
         instance_ = nullptr;
     }
+}
+
+void MxlSession::restore_domain() {
+    std::lock_guard lock(restore_mu_);
+    if (std::filesystem::exists(std::filesystem::path(domain_) / "domain_def.json")) return;
+    ensure_output_domain(domain_, domain_id_, history_duration_ns_);
+    log_warn("MXL domain " + domain_ + " was removed from outside: created again");
 }
 
 void MxlSession::remove_own_domain() {
@@ -162,7 +170,14 @@ void MxlFlow::open(MxlSession& session, const std::string& flow_json) {
     const auto st = mxlCreateFlowWriter(static_cast<mxlInstance>(session.instance()), flow_json.c_str(), nullptr, &w, nullptr, &created);
     if (st != MXL_STATUS_OK || !w) throw Error("mxlCreateFlowWriter failed status " + std::to_string(static_cast<int>(st)) + " id " + id_);
     writer_ = w;
+    data_path_ = session.domain_dir() + "/" + id_ + ".mxl-flow/data";
     log_info(std::string(created ? "created" : "opened") + " flow " + id_);
+}
+
+bool MxlFlow::present() const {
+    std::error_code ec;
+    // An error other than "not there" is no reason to open the flow again.
+    return writer_ && (std::filesystem::exists(data_path_, ec) || ec);
 }
 
 void MxlFlow::close(MxlSession& session) {
@@ -188,10 +203,13 @@ bool MxlFlow::write_data(std::uint64_t index, const std::uint8_t* data, std::siz
     return st == MXL_STATUS_OK;
 }
 
-bool MxlFlow::write_audio(std::uint64_t sample_index, const float* planar, int channels, int count) {
+bool MxlFlow::write_audio(std::uint64_t first_sample, const float* planar, int channels, int count) {
     if (!writer_ || !planar || count <= 0 || channels <= 0) return false;
     mxlMutableWrappedMultiBufferSlice slices{};
-    auto st = mxlFlowWriterOpenSamples(static_cast<mxlFlowWriter>(writer_), sample_index, static_cast<std::size_t>(count), &slices);
+    // MXL takes the index after the last sample. With the first one the blocks overlapped whenever
+    // a grain has one sample more than the one before (59.94, 29.97), and MXL refused them.
+    auto st = mxlFlowWriterOpenSamples(static_cast<mxlFlowWriter>(writer_), first_sample + static_cast<std::uint64_t>(count),
+                                       static_cast<std::size_t>(count), &slices);
     if (st != MXL_STATUS_OK) return false;
     const int nch = static_cast<int>(slices.count);
     const auto stride = slices.stride;

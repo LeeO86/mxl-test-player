@@ -173,6 +173,9 @@ if(PLAYER_BUILD_TESTS)
     # Lab tool of tests/integration/keying.py: one grain's payload as a reader gets it.
     add_executable(player_grain_dump tests/tools/grain_dump.cpp)
     target_link_libraries(player_grain_dump PRIVATE mxl::mxl)
+    # Lab tool of tests/integration/flows.py: the beep of the A/V sync pattern against its flash.
+    add_executable(player_av_sync tests/tools/av_sync.cpp)
+    target_link_libraries(player_av_sync PRIVATE mxl::mxl)
 endif()
 
 install(TARGETS mxl-test-player RUNTIME DESTINATION bin)

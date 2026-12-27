@@ -639,8 +639,13 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             auto b = body_json();
             Upload u;
             u.id = uuid_v5(uuid_namespace_dns(), b.value("name", "upload") + std::to_string(uploads.size())).str();
-            u.name = b.value("name", "upload.bin");
-            u.size = b.value("size", 0);
+            // Only the file name: a path in it would write outside the library.
+            u.name = fs::path(b.value("name", "upload.bin")).filename().string();
+            if (u.name.empty() || u.name == "." || u.name == "..") {
+                text(json{{"error", "invalid file name"}}, 400);
+                return;
+            }
+            u.size = b.value("size", std::uint64_t{0});
             u.options = b.value("options", json::object());
             if (u.size > cfg.upload_limit_bytes) {
                 text(json{{"error", "file exceeds upload limit"}}, 413);
@@ -667,8 +672,23 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             if (rest.find("/chunks/") != std::string::npos && req.method == "PUT") {
                 const auto num = std::stoi(rest.substr(rest.rfind('/') + 1));
                 auto dest = fs::path(cfg.library_dir) / "_uploads" / id / ("chunk-" + std::to_string(num));
+                std::uint64_t total = req.body.size();
+                std::error_code ec;
+                for (const auto& [n, file] : it->second.chunks)
+                    if (n != num) total += fs::file_size(file, ec);
+                if (total > (it->second.size > 0 ? it->second.size : cfg.upload_limit_bytes)) {
+                    text(json{{"error", "more bytes than announced"}}, 413);
+                    return;
+                }
                 std::ofstream out(dest, std::ios::binary);
                 out.write(reinterpret_cast<const char*>(req.body.data()), static_cast<std::streamsize>(req.body.size()));
+                out.close();
+                if (!out) {
+                    it->second.chunks.erase(num);
+                    fs::remove(dest, ec);
+                    text(json{{"error", "chunk not written, is the library volume full?"}}, 507);
+                    return;
+                }
                 it->second.chunks[num] = dest;
                 text(json{{"ok", true}, {"chunk", num}, {"bytes", req.body.size()}});
                 return;
@@ -681,7 +701,18 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                         std::ifstream in(ch.second, std::ios::binary);
                         out << in.rdbuf();
                     }
-                    out.flush();
+                    out.close();
+                    std::error_code ec;
+                    if (!out) {
+                        fs::remove(assembled, ec);
+                        text(json{{"error", "file not written, is the library volume full?"}}, 507);
+                        return;
+                    }
+                    if (it->second.size > 0 && fs::file_size(assembled, ec) != it->second.size) {
+                        fs::remove(assembled, ec);
+                        text(json{{"error", "upload incomplete"}}, 400);
+                        return;
+                    }
                 }
                 auto opts = it->second.options;
                 auto name = it->second.name;
@@ -782,7 +813,8 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             text(json{{"error", "bad path"}}, 400);
             return;
         }
-        fs::path file = fs::path(web_root) / rel.substr(1);
+        // relative_path(): "//etc/passwd" would replace the web root by an absolute path.
+        fs::path file = fs::path(web_root) / fs::path(rel).relative_path();
         if (fs::is_directory(file)) file /= "index.html";
         if (!fs::exists(file)) file = fs::path(web_root) / "index.html";
         if (fs::exists(file) && fs::is_regular_file(file)) {

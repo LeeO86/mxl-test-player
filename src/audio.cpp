@@ -202,20 +202,13 @@ void render_audio(const AudioProgram& prog, std::uint64_t start, int count, bool
             if (ch.invert) v = -v;
             dst[i] = static_cast<float>(v);
         }
-        if (sync_frame || ch.signal == AudioSignal::SyncBeep) {
+        if (sync_frame && !ch.mute) {
             const double beep_amp = dbfs_to_lin(prog.beep_dbfs);
             const int beep_n = std::min(count, static_cast<int>(prog.beep_ms * 0.001 * kSr));
-            const bool force = ch.signal == AudioSignal::SyncBeep;
-            if (sync_frame || force) {
-                for (int i = 0; i < beep_n; ++i) {
-                    const double t = static_cast<double>(i) / kSr;
-                    float b = static_cast<float>(std::sin(2.0 * kPi * prog.beep_hz * t) * beep_amp);
-                    if (ch.invert) b = -b;
-                    if (!ch.mute) {
-                        if (force) dst[i] = b;
-                        else dst[i] += b;
-                    }
-                }
+            for (int i = 0; i < beep_n; ++i) {
+                const double t = static_cast<double>(i) / kSr;
+                const float b = static_cast<float>(std::sin(2.0 * kPi * prog.beep_hz * t) * beep_amp);
+                dst[i] += ch.invert ? -b : b;
             }
         }
     }
