@@ -325,6 +325,12 @@ Output::Media Output::load_media(const SourceDesc& src, const VideoFormat& fmt) 
     }
     media.ready = fs::exists(mezz);
     media.ram = false;
+    // The frames that are really in the file: at 59.94 and 29.97 the conversion may write one less than
+    // calculated, and every loop then had a repeated frame without sound at its end.
+    if (MezzanineReader file; media.ready) {
+        std::string err;
+        if (file.open(mezz.string(), err) && file.frame_count() > 0) media.frames = file.frame_count();
+    }
     media.mezz = mezz.string();
     return media;
 }
@@ -676,6 +682,7 @@ void Output::writer_main() {
     std::unordered_map<const std::uint8_t*, SlotState> fill_slots;
     std::unordered_map<const std::uint8_t*, SlotState> key_slots;
     std::vector<DrawnRect> drawn;
+    ClipAudio clip_audio;
     bool stream_held = false;
     auto next_flow_check = std::chrono::steady_clock::now();
     while (!stop_) {
@@ -1104,6 +1111,7 @@ void Output::writer_main() {
         const int channels = cfg.audio_channels;
         const std::uint32_t count = samples_in_grain(idx, gr);
         const std::uint64_t sample_index = samples_until_grain(idx, gr);
+        const std::size_t second_field_at = field == 1 ? samples_in_grain(abs_frame * 2, gr) : 0;  // in the frame's audio
         std::vector<float> planar(static_cast<std::size_t>(channels) * count, 0.f);
         const bool silence = idle || (transport == "pause" && cfg.pause_audio == PauseAudio::Silence) ||
                              (src.type == "still" && src.audio == "silence");
@@ -1112,30 +1120,16 @@ void Output::writer_main() {
             const bool beep = program.sync_beep && is_sync_frame(abs_frame, fmt.frame_rate) && field <= 0;
             render_audio(program, sample_index, static_cast<int>(count), beep, planar.data());
         } else if (!silence && media->ram && media->clip.channels > 0 && media->clip.audio_samples > 0) {
-            const Rational fr = fmt.frame_rate;
-            const std::uint64_t base = samples_until_grain(static_cast<std::uint64_t>(std::max<std::int64_t>(0, media_frame)), fr);
-            std::uint64_t offset = base;
-            if (field == 1) offset += samples_in_grain(abs_frame * 2, gr);
-            const int sch = media->clip.channels;
-            for (std::uint32_t i = 0; i < count; ++i) {
-                const std::uint64_t s = (offset + i) % media->clip.audio_samples;
-                for (int c = 0; c < channels; ++c) {
-                    float v = 0;
-                    if (c < sch) v = media->clip.audio[s * static_cast<std::uint64_t>(sch) + c];
-                    planar[static_cast<std::size_t>(c) * count + i] = v;
-                }
-            }
+            const auto f = static_cast<std::uint64_t>(std::max<std::int64_t>(0, media_frame));
+            const auto first = std::min(samples_until_grain(f, fmt.frame_rate), media->clip.audio_samples);
+            const auto n = std::min<std::uint64_t>(samples_in_grain(f, fmt.frame_rate), media->clip.audio_samples - first);
+            clip_audio.push(media.get(), media_frame, media->frames, media->clip.audio.data() + first * static_cast<std::uint64_t>(media->clip.channels),
+                            static_cast<std::size_t>(n), media->clip.channels, second_field_at);
+            clip_audio.take(count, channels, planar.data());
         } else if (!silence && streamed && streamed->channels > 0) {
-            // The streamed frame's samples (the second field takes the frame's second part).
-            std::uint32_t offset = 0;
-            if (field == 1) offset = samples_in_grain(abs_frame * 2, gr);
-            const int sch = streamed->channels;
-            const auto have = static_cast<std::uint32_t>(streamed->audio.size() / static_cast<std::size_t>(sch));
-            for (std::uint32_t i = 0; i < count && offset + i < have; ++i) {
-                for (int c = 0; c < channels && c < sch; ++c) {
-                    planar[static_cast<std::size_t>(c) * count + i] = streamed->audio[static_cast<std::size_t>(offset + i) * static_cast<std::size_t>(sch) + c];
-                }
-            }
+            clip_audio.push(media.get(), media_frame, media->frames, streamed->audio.data(),
+                            streamed->audio.size() / static_cast<std::size_t>(streamed->channels), streamed->channels, second_field_at);
+            clip_audio.take(count, channels, planar.data());
         } else if (!silence && src.type == "still") {
             render_audio(program_for(src, channels), sample_index, static_cast<int>(count), false, planar.data());
         }

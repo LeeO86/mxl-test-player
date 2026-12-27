@@ -214,6 +214,33 @@ void render_audio(const AudioProgram& prog, std::uint64_t start, int count, bool
     }
 }
 
+void ClipAudio::push(const void* clip, std::int64_t frame, std::int64_t frames, const float* samples, std::size_t count, int channels,
+                     std::size_t skip) {
+    if (clip == clip_ && frame == frame_) return;
+    const bool follows = clip == clip_ && channels == channels_ && (frame == frame_ + 1 || (frame == 0 && frame_ == frames - 1));
+    if (follows) skip = 0;
+    else left_.clear();
+    skip = std::min(skip, count);
+    clip_ = clip;
+    frame_ = frame;
+    channels_ = channels;
+    left_.insert(left_.end(), samples + skip * static_cast<std::size_t>(channels), samples + count * static_cast<std::size_t>(channels));
+}
+
+void ClipAudio::take(std::uint32_t count, int channels, float* planar) {
+    const auto sch = static_cast<std::size_t>(channels_);
+    const auto have = channels_ > 0 ? static_cast<std::uint32_t>(left_.size() / sch) : 0;
+    // One or two samples short: the last one again, a zero would be a click.
+    const std::uint32_t filled = have > 0 && have + 2 >= count ? count : std::min(have, count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        for (int c = 0; c < channels; ++c) {
+            planar[static_cast<std::size_t>(c) * count + i] =
+                i < filled && c < channels_ ? left_[static_cast<std::size_t>(std::min(i, have - 1)) * sch + static_cast<std::size_t>(c)] : 0.f;
+        }
+    }
+    left_.erase(left_.begin(), left_.begin() + static_cast<std::ptrdiff_t>(std::min(have, count) * sch));
+}
+
 double goertzel_amplitude(const float* x, int n, double freq, double sample_rate) {
     const double w = 2.0 * kPi * freq / sample_rate;
     const double coeff = 2.0 * std::cos(w);

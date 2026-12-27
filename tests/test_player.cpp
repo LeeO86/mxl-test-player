@@ -939,6 +939,38 @@ TEST_CASE("the sync beep signal beeps on the sync frame only") {
     CHECK(goertzel_amplitude(audio.data() + 960, 960, 1000.0, 48000.0) > 0.05);
 }
 
+TEST_CASE("clip audio has no gap at 59.94, over the loop and from field to field") {
+    const Rational rate{60000, 1001};
+    const std::int64_t frames = 100;
+    const auto total = samples_until_grain(frames, rate);
+    // A ramp per loop: every output sample says which clip sample it is.
+    std::vector<float> clip(total);
+    for (std::size_t i = 0; i < clip.size(); ++i) clip[i] = static_cast<float>(i + 1);
+    ClipAudio audio;
+    std::vector<float> out(801);
+    float last = 0;
+    int repeated = 0;
+    int other = 0;
+    for (std::uint64_t n = 0; n < 1000; ++n) {
+        const auto f = n % static_cast<std::uint64_t>(frames);
+        audio.push(&clip, static_cast<std::int64_t>(f), frames, clip.data() + samples_until_grain(f, rate), samples_in_grain(f, rate), 1);
+        const auto count = samples_in_grain(12345 + n, rate);  // the grains start elsewhere in the 800/801 pattern
+        audio.take(count, 1, out.data());
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (last > 0 && out[i] == last) ++repeated;
+            else if (last > 0 && out[i] != last + 1 && !(last == static_cast<float>(total) && out[i] == 1)) ++other;
+            last = out[i];
+        }
+    }
+    CHECK(other == 0);
+    CHECK(repeated <= 11);  // at most one per loop and one at the start
+    // The last frame of a clip that does not loop is held without its sound.
+    audio.push(&clip, 99, frames, clip.data(), 800, 1);
+    audio.take(800, 1, out.data());
+    audio.take(800, 1, out.data());
+    CHECK(out[799] == 0.f);
+}
+
 TEST_CASE("av sync flash lines up with beep sample index") {
     const Rational rate{50, 1};
     int flashes = 0;
