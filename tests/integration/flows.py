@@ -60,6 +60,12 @@ def expect(ok, text):
         failures.append(text)
 
 
+def files(domain):
+    """The flows of the domain with their inodes: the same files, not only the same names."""
+    paths = [domain / "domain_def.json", *domain.glob("*.mxl-flow/data")]
+    return {str(p.relative_to(domain)): p.stat().st_ino for p in paths if p.exists()}
+
+
 def main():
     domain = Path(f"/dev/shm/mtp-flows-{os.getpid()}")
     work = Path(f"/tmp/mtp-flows-{os.getpid()}")
@@ -120,6 +126,19 @@ def main():
         except SystemExit:
             expect(False, "domain removed: created again")
 
+        # A second player with the same settings (a rolling update) must leave the domain alone.
+        running = files(domain)
+        for what, ports, code in (("stopped", {"WEB_PORT": str(WEB + 2), "NMOS_PORT": str(NMOS + 2)}, 143), ("port in use", {}, 75)):
+            (work / "second").mkdir(exist_ok=True)
+            second = subprocess.Popen([str(BUILD / "mxl-test-player")], env={**env, **ports, "CONFIG_DIR": str(work / "second"),
+                                      "PLAYER_LIBRARY_DIR": str(work / "second")}, stdout=log, stderr=subprocess.STDOUT)
+            if ports:
+                wait("second player", lambda: socket.create_connection(("127.0.0.1", WEB + 2), 1).close() is None)
+                time.sleep(0.5)
+                second.send_signal(signal.SIGTERM)
+            ended = second.wait(timeout=15)
+            expect(ended == code and files(domain) == running, f"second player, {what}: exit {ended}, the domain stays")
+
         before = http("GET", "/api/v1/outputs/0")[1]["audio_channels"]
         for channels in (0, 1000):
             code = http("PATCH", "/api/v1/outputs/0", {"label": "changed", "audio_channels": channels})[0]
@@ -133,6 +152,29 @@ def main():
             expect(not (work / "outside").exists() and [i["name"] for i in http("GET", "/api/v1/library")[1]][-1:] == ["outside"],
                    f"upload named {name} stays in the library")
         expect(http("POST", "/api/v1/uploads", {"name": "..", "size": 4})[0] == 400, "upload without a file name refused")
+        expect(http("POST", "/api/v1/uploads", {"name": "x" * 201, "size": 4})[0] == 400, "upload with a very long name refused")
+        code, meta = http("POST", "/api/v1/uploads", {"name": "chunk-0", "size": 4})
+        http("PUT", f"/api/v1/uploads/{meta['id']}/chunks/0", raw=b"test")
+        code = http("POST", f"/api/v1/uploads/{meta['id']}/complete", {})[0]
+        expect(code == 201, f"upload named like a chunk: {code}")
+
+        # A playlist names other files: they must not become a clip.
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=320x180:r=25:d=1", "-c:v", "mpeg2video",
+                        str(work / "secret.ts")], check=True)
+        playlist = f"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\n{work}/secret.ts\n#EXT-X-ENDLIST\n".encode()
+        for name, content, wanted in (("list.m3u8", playlist, "failed"), ("clip.ts", (work / "secret.ts").read_bytes(), "ready")):
+            code, meta = http("POST", "/api/v1/uploads", {"name": name, "size": len(content)})
+            http("PUT", f"/api/v1/uploads/{meta['id']}/chunks/0", raw=content)
+            item = http("POST", f"/api/v1/uploads/{meta['id']}/complete", {})[1]["id"]
+            state = lambda: http("GET", f"/api/v1/library/{item}")[1]["conversions"].get("720p59.94", {}).get("status")
+            wait(name, lambda: state() in ("ready", "failed"), 30)
+            expect(state() == wanted, f"upload of {name}: conversion {state()}")
+
+        deep = b"[" * 100000 + b"]" * 100000
+        for path in ("/api/v1/presets", "/api/v1/playlists", "/api/v1/config/import"):
+            code = http("POST", path, raw=b'{"name":"deep","state":{"presets":[' + deep + b']},"items":' + deep + b"}")[0]
+            expect(code == 400 and proc.poll() is None, f"deep JSON to {path} refused: {code}")
+
         code, meta = http("POST", "/api/v1/uploads", {"name": "short.bin", "size": 4})
         code = http("PUT", f"/api/v1/uploads/{meta['id']}/chunks/0", raw=b"12345")[0]
         expect(code == 413, f"more bytes than announced refused: {code}")

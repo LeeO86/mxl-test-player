@@ -971,6 +971,30 @@ TEST_CASE("clip audio has no gap at 59.94, over the loop and from field to field
     CHECK(out[799] == 0.f);
 }
 
+TEST_CASE("the first frame after a pause has its sound, also when it is the held one") {
+    const std::vector<float> samples(960, 0.5f);
+    std::vector<float> out(960);
+    ClipAudio audio;
+    audio.push(&samples, 7, 100, samples.data(), 960, 1);
+    audio.take(960, 1, out.data());
+    audio.pause();
+    audio.push(&samples, 7, 100, samples.data(), 960, 1);
+    audio.take(960, 1, out.data());
+    CHECK(out[0] == 0.5f);
+    CHECK(out[959] == 0.5f);
+}
+
+TEST_CASE("JSON nested deeper than 64 levels is refused") {
+    auto lists = [](int n) { return std::string(static_cast<std::size_t>(n), '[') + std::string(static_cast<std::size_t>(n), ']'); };
+    CHECK_FALSE(json_too_deep(lists(64)));
+    CHECK(json_too_deep(lists(65)));
+    CHECK(json_too_deep("{\"a\":" + lists(64) + "}"));
+    std::string flat = "[[]";
+    for (int i = 0; i < 1000; ++i) flat += ",[]";
+    CHECK_FALSE(json_too_deep(flat + "]"));  // side by side is no depth
+    CHECK_FALSE(json_too_deep("{\"a\":\"\\\"" + std::string(100, '[') + "\"}"));  // text is no depth
+}
+
 TEST_CASE("av sync flash lines up with beep sample index") {
     const Rational rate{50, 1};
     int flashes = 0;

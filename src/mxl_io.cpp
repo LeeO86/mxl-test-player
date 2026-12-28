@@ -14,6 +14,10 @@
 #include <filesystem>
 #include <fstream>
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
 namespace mtp {
 namespace {
 
@@ -35,6 +39,21 @@ std::string safe_group(std::string label) {
         if (c == ':') c = ' ';
     if (label.empty()) label = "Output";
     return label;
+}
+
+// True while a process has a flow of the domain open for writing: MXL writers hold a shared lock on
+// the flow's data file, readers none (mxlGarbageCollectFlows looks at the same lock).
+bool has_active_writer(const std::string& domain_dir) {
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(domain_dir, ec)) {
+        if (entry.path().extension() != ".mxl-flow") continue;
+        const int fd = ::open((entry.path() / "data").c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        const bool active = ::flock(fd, LOCK_EX | LOCK_NB) != 0;
+        ::close(fd);
+        if (active) return true;
+    }
+    return false;
 }
 
 }  // namespace
@@ -116,6 +135,12 @@ void MxlSession::remove_own_domain() {
     const auto name = std::filesystem::path(domain_).filename().string();
     if (name.empty() || name == "mxl" || name == "." || name == "..") {
         log_error("refusing to remove MXL path " + domain_);
+        return;
+    }
+    // Our own writers are closed: this is another player with the same settings, started before this
+    // one ended (a rolling update).
+    if (has_active_writer(domain_)) {
+        log_warn("domain_cleanup_skipped: another process writes a flow in " + domain_);
         return;
     }
     std::error_code ec;

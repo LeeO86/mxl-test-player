@@ -64,6 +64,9 @@ public:
     // The next `count` samples, channel-major. Silence when there are none.
     void take(std::uint32_t count, int channels, float* planar);
 
+    // Playback is paused: the next frame starts afresh, also when it is the same one.
+    void pause() { clip_ = nullptr; }
+
 private:
     const void* clip_ = nullptr;
     std::int64_t frame_ = -1;

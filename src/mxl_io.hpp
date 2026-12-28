@@ -25,6 +25,7 @@ public:
 
     void open(const std::string& domain_dir, const std::string& domain_id, std::uint64_t history_duration_ns);
     void close();
+    // Keeps it while another process writes a flow in it.
     void remove_own_domain();
     // The domain directory was removed from outside: creates it again with the same id and options.
     void restore_domain();
