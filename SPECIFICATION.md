@@ -328,8 +328,10 @@ is kept (configurable retention) so changing the platform format later is possib
   RAM clip mode, frame-accurate to the nearest mezzanine frame).
 - **Playlists**: ordered items with per-entry loop count (1..n or infinite for the
   last), cut transitions in v1; next item preloaded so the cut is frame-accurate.
-- **Start on boot**: each output remembers its source and transport state and
-  resumes after restart (state file under `/config`).
+- **Start on boot**: each output remembers its source, transport state, burn-ins, sender enables
+  and output settings (key mode, ANC, timecode source, drop frame, `atc`, loop, pause audio, idle
+  key) and resumes after a restart (state file under `/config`): one that played goes on playing from
+  the start of its clip. The label, the format and the audio channels come from the settings.
 - **Gapless loop**: the next loop starts on the grain directly after the last frame;
   decode-ahead keeps at least `PLAYER_PREROLL_FRAMES` (default 25) ready.
 
@@ -449,7 +451,8 @@ is kept (configurable retention) so changing the platform format later is possib
   source, transport buttons, loop toggle, progress bar and remaining time, audio
   meters (WebSocket), burn-in toggles, source picker (patterns, library, playlists).
 - **Library**: upload, conversion queue with progress, item list with thumbnails,
-  metadata, tags, filter/search, re-convert, delete (refused while in use).
+  metadata, tags, filter/search, re-convert, delete (409 while an output plays or holds the item, has it
+  in its playlist or shows it as a moving box).
 - **Patterns**: presets editor (video pattern + audio signal set + parameters).
 - **Burn-ins** panel per output (on the output card): toggles for the standard
   burn-ins, a list of text layers with inline editing, and the moving box controls

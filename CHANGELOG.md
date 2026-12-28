@@ -8,7 +8,10 @@
 - **An output directory that belongs to someone else ends the start with exit code 78** when `MXL_OUTPUT_DOMAIN_ID` is set and `domain_def.json` there has another id. Nothing is written there. Before, the player logged an error and wrote its flows into that domain. Without `MXL_OUTPUT_DOMAIN_ID` nothing changes.
 - **`/livez` answers 503 when the writer thread of an output has not moved for 10 s**, and names it in the body and the log. Only a restart helps then. A missing registry, clip or viewer never causes it.
 - **`STATE_DIR` is a second name for `CONFIG_DIR`.** It was ignored before and works now: check that it is not set to something else by accident. Both set to different values end the start with 78.
+- **The output settings come back after a restart**: key mode, ANC, timecode source, drop frame, timecode type (`atc`), loop, pause audio and idle key. Before, they were lost and came from the configuration file again. The label, the format and the audio channels still come from the deployment. **For these settings the saved state now wins over `outputs` in the configuration file**, as it did for the burn-ins. At the first start after the update an output therefore has the key mode, ANC, timecode source and loop it ran with before, not those of the configuration file. An import restores the same settings.
+- **A library item that is on air is not deleted**: 409 with the names of the outputs. On air means that an output plays or holds it, has it in its playlist, or shows it as a moving box. A stopped output does not count.
 - Yes/no settings take `true/false`, `1/0`, `yes/no` and `on/off` in any case (`True` was refused before). A value in the config file that is not `true` or `false` ends the start with 78; before, it was ignored.
+- Not changed, and now a fixed rule: an output that played goes on playing after a restart (from the start of its clip), a paused or stopped one stays so, and a sender that is off stays off. The ids depend on the position of the output (Out 1, Out 2, …).
 - A version tag publishes only the full version (`1.2.3`). The moving tags `1.2` and `1` are no longer updated.
 
 ### Fixes

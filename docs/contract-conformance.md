@@ -1,8 +1,8 @@
 # Conformance with the media function contract
 
-State: 1.4.0 and the changes under `[Unreleased]` in the CHANGELOG, contract version 1.0 (27 December 2026). "Lab" means checked by hand with this code. `flows.py`, `contract.py`, `senders.py`, `lifecycle.py` and `slow_ui.py` are in `tests/integration/` and run in CI. Requirements for the platform (PLT) are not listed.
+State: 1.4.0 and the changes under `[Unreleased]` in the CHANGELOG, contract version 1.0 (27 December 2026). "Lab" means checked by hand with this code. `flows.py`, `contract.py`, `senders.py`, `restart.py`, `lifecycle.py` and `slow_ui.py` are in `tests/integration/` and run in CI. Requirements for the platform (PLT) are not listed.
 
-Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-5, STA-4, STA-12, EXP-3, RES-5, RES-6, REL-8, REL-9.
+Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-5, STA-12, EXP-3, RES-5, RES-6, REL-8, REL-9.
 
 ## Conformance
 
@@ -67,7 +67,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-5, STA-4, STA-12, EXP-3, R
 | NMOS-1 | gap | IS-04 v1.3 and IS-05 v1.1 for single senders; `/bulk` is missing (404) |
 | NMOS-2 | met | `nmos_sender_json()`; unit test |
 | NMOS-3 | met | UUIDv5 of the seed; unit tests; lab: same ids after a restart and after SIGKILL |
-| NMOS-4 | gap | The ids depend on the position of the output (Out 1, Out 2, …). The number of outputs is fixed by the settings and the UI cannot sort them |
+| NMOS-4 | gap | Accepted exception: the ids depend on the position of the output (Out 1, Out 2, …). The number of outputs is fixed by the settings and the UI cannot sort them |
 | NMOS-5 | met | Unit test |
 | NMOS-6 | met | `tests/integration/lifecycle.py` (`NMOS_LABEL`) |
 | NMOS-7 | met | On node and device: `lifecycle.py`, lab |
@@ -134,7 +134,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-5, STA-4, STA-12, EXP-3, R
 | STA-1 | met | `CONFIG_DIR`, second name `STATE_DIR` |
 | STA-2 | met | `CONFIG_DIR` and `PLAYER_LIBRARY_DIR` |
 | STA-3 | met | README "State" |
-| STA-4 | gap | Label, format, key mode, ANC and timecode source changed in the UI are saved but not restored; the settings win (README "State") |
+| STA-4 | met | `restart.py`. Label, format and audio channels belong to the settings, not to the state (README "State") |
 | STA-5 | met | `write_file_atomic()`; unit test |
 | STA-6 | met | No paths, names or addresses in `state.json` |
 | STA-7 | met | Unknown fields are ignored; an unreadable file is kept as `state.json.invalid` |
@@ -142,7 +142,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-5, STA-4, STA-12, EXP-3, R
 | STA-9 | met | Unit tests of the library index: a broken entry is logged and skipped |
 | STA-10 | met | `_uploads` in the library, removed at start and stop: `lifecycle.py` |
 | STA-11 | met | Lab: full state volume (old file kept, saved again when there is room), full library volume (upload refused with 507) |
-| STA-12 | gap | An output that played goes on playing after a restart; there is no setting for it. Wanted for a test source |
+| STA-12 | gap | Accepted exception: a test source that played goes on playing after a restart, without a setting for it. A sender that is off stays off: `restart.py`, `senders.py` |
 | STA-13 | not applicable | No secrets |
 
 ## Export and import
@@ -150,7 +150,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-5, STA-4, STA-12, EXP-3, R
 | Requirement | Status | Evidence or reason |
 | --- | --- | --- |
 | EXP-1 | met | `contract.py`, `lifecycle.py` |
-| EXP-2 | met | `lifecycle.py`. As after a restart, label and format are not restored (STA-4) |
+| EXP-2 | met | `lifecycle.py`. As after a restart, label, format and audio channels come from the settings |
 | EXP-3 | gap | It replaces and is not refused on air (README "State"); a missing library item is not reported in the answer |
 | EXP-4 | not applicable | No secrets |
 | EXP-5 | met | Items by id |
