@@ -137,6 +137,7 @@ struct App::Impl {
     explicit Impl(Config c)
         : cfg(std::move(c)), library(cfg) {}
 
+    json outputs_state() const;
     void save_state();
     void load_state();
     void apply_state(const json& j);
@@ -153,28 +154,28 @@ Output* App::Impl::out(int index) {
     return outputs[static_cast<std::size_t>(index)].get();
 }
 
-void App::Impl::save_state() {
-    std::lock_guard state_lock(state_mu);
+// The output settings that come back after a restart. Not among them: the format, the audio
+// channels and the label, because the deployment sets those.
+static const char* const kRestored[] = {"key_mode", "anc", "tc_source", "drop_frame", "atc", "loop", "pause_audio", "idle_key"};
+
+// Per output what the state file and the export hold.
+json App::Impl::outputs_state() const {
     json arr = json::array();
     for (const auto& o : outputs) {
-        auto st = o->status();
-        arr.push_back(json{{"source", st["source"]},
-                           {"transport", st["transport"]},
-                           {"loop", st["loop"]},
-                           {"burnin", st["burnin"]},
-                           {"label", st["label"]},
-                           {"format", st["format"]},
-                           {"key_mode", st["key_mode"]},
-                           {"anc", st["anc"]},
-                           {"tc_source", st["tc_source"]},
-                           {"master_video", st.value("master_video", true)},
-                           {"master_audio", st.value("master_audio", true)},
-                           {"master_data", st.value("master_data", true)},
-                           {"master_key", st.value("master_key", true)}});
+        const auto st = o->status();
+        json e;
+        for (const char* key : {"source", "transport", "burnin", "label", "format", "master_video", "master_audio", "master_data", "master_key"}) e[key] = st.at(key);
+        for (const char* key : kRestored) e[key] = st.at(key);
+        arr.push_back(std::move(e));
     }
+    return arr;
+}
+
+void App::Impl::save_state() {
+    std::lock_guard state_lock(state_mu);
     std::error_code ec;
     fs::create_directories(fs::path(cfg.state_path).parent_path(), ec);
-    const auto error = write_file_atomic(cfg.state_path, json{{"outputs", arr}, {"presets", presets}, {"playlists", playlists}}.dump(2));
+    const auto error = write_file_atomic(cfg.state_path, json{{"outputs", outputs_state()}, {"presets", presets}, {"playlists", playlists}}.dump(2));
     if (error != state_error && !error.empty()) log_error("state: " + error + "; the last saved state stays");  // once, not at every change
     state_error = error;
 }
@@ -196,7 +197,9 @@ static void check_state(const json& j) {
         if (o.contains("burnin")) burnin_from_json(o.at("burnin"));
         if (o.contains("source")) source_from_json(o.at("source"));
         if (o.contains("transport")) (void)o.at("transport").get<std::string>();
-        for (const char* key : {"master_video", "master_audio", "master_data", "master_key"})
+        for (const char* key : {"key_mode", "tc_source", "atc", "pause_audio", "idle_key"})
+            if (o.contains(key)) (void)o.at(key).get<std::string>();
+        for (const char* key : {"anc", "drop_frame", "loop", "master_video", "master_audio", "master_data", "master_key"})
             if (o.contains(key)) (void)o.at(key).get<bool>();
     }
 }
@@ -230,6 +233,12 @@ void App::Impl::apply_state(const json& state) {
     int i = 0;
     for (const auto& o : j["outputs"]) {
         if (i >= static_cast<int>(outputs.size())) break;
+        // Only what differs: a key mode set again would open the flows again.
+        const auto st = outputs[i]->status();
+        json settings = json::object();
+        for (const char* key : kRestored)
+            if (o.contains(key) && o.at(key) != st.at(key)) settings[key] = o.at(key);
+        if (!settings.empty()) outputs[i]->patch(settings);
         if (o.contains("burnin")) outputs[i]->set_burnin(burnin_from_json(o["burnin"]));
         if (o.contains("source")) outputs[i]->set_source(source_from_json(o["source"]));
         if (o.contains("transport")) outputs[i]->command(o["transport"].get<std::string>() == "pause" ? "pause" : o["transport"].get<std::string>() == "stop" ? "stop" : "play");
@@ -470,26 +479,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                             {"nmos_label", cfg.nmos_label},
                             {"nmos_seed", cfg.nmos_seed},
                             {"nmos_host_address", cfg.nmos_host_address}}},
-                      {"state", json{{"outputs", [&] {
-                                          json arr = json::array();
-                                          for (const auto& o : outputs) {
-                                              auto st = o->status();
-                                              arr.push_back(json{{"source", st["source"]},
-                                                                  {"transport", st["transport"]},
-                                                                  {"loop", st["loop"]},
-                                                                  {"burnin", st["burnin"]},
-                                                                  {"label", st["label"]},
-                                                                  {"format", st["format"]},
-                                                                  {"key_mode", st["key_mode"]},
-                                                                  {"anc", st["anc"]},
-                                                                  {"tc_source", st["tc_source"]},
-                                                                  {"master_video", st["master_video"]},
-                                                                  {"master_audio", st["master_audio"]},
-                                                                  {"master_data", st["master_data"]},
-                                                                  {"master_key", st["master_key"]}});
-                                          }
-                                          return arr;
-                                      }()},
+                      {"state", json{{"outputs", outputs_state()},
                                       {"presets", presets},
                                       {"playlists", playlists}}}});
             return;
@@ -677,6 +667,13 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                 return;
             }
             if (leaf.empty() && req.method == "DELETE") {
+                std::string users;
+                for (const auto& o : outputs)
+                    if (o->on_air(id)) users += (users.empty() ? "" : ", ") + o->status().value("label", "");
+                if (!users.empty()) {
+                    text(json{{"error", "the item is on air on " + users + ": play something else there first"}}, 409);
+                    return;
+                }
                 std::string err;
                 if (!library.remove(id, err)) {
                     text(json{{"error", err}}, 409);

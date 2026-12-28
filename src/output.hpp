@@ -52,6 +52,9 @@ public:
     void set_burnin(const BurnInConfig& b);
     void patch(const nlohmann::json& body);
     void seek(std::int64_t frame);
+    // The output shows the library item: its source or an entry of its playlist (not while it is
+    // stopped), or a moving box, which a stopped output shows too.
+    bool on_air(const std::string& item_id) const;
     void set_master(const std::string& sender_id, bool enabled);
     // Seconds since the writer thread last went round its loop; 0 before it runs.
     double writer_stalled_s() const;

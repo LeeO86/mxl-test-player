@@ -1441,6 +1441,15 @@ void Output::seek(std::int64_t frame) {
     if (cb) cb();
 }
 
+bool Output::on_air(const std::string& item_id) const {
+    std::lock_guard lock(mu_);
+    for (const auto& box : cfg_.burnin.boxes)
+        if (box.enabled && box.content == item_id) return true;
+    if (transport_ == "stop") return false;
+    if (source_.type == "playlist") return std::any_of(source_.entries.begin(), source_.entries.end(), [&](const PlaylistEntry& e) { return e.item_id == item_id; });
+    return (source_.type == "video" || source_.type == "still") && source_.item_id == item_id;
+}
+
 void Output::set_master(const std::string& sender_id, bool enabled) {
     OutputIds id;
     {

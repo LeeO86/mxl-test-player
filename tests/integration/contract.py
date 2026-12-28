@@ -212,6 +212,7 @@ def nmos():
 def state(work):
     before = http("GET", "/api/v1/config/export")[1]["state"]
     for name, doc in (("a number", 5), ("a list", []), ("nothing known", {"a": 1}), ("a wrong type", {"outputs": [{"transport": 5}]}),
+                      ("a wrong type in the settings", {"outputs": [{"loop": False, "key_mode": 1}]}),
                       ("a preset with a number as id", {"presets": [{"id": 5}]})):
         code = http("POST", "/api/v1/config/import", doc)[0]
         expect(code == 400 and http("GET", "/api/v1/config/export")[1]["state"] == before, f"import of {name} refused: {code}")

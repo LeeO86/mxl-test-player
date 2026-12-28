@@ -86,7 +86,7 @@ async function saveEdit() {
 }
 async function remove(item) {
   const users = usedBy(item).map((o) => o.label);
-  const warn = users.length ? `\n${users.join(", ")} use${users.length === 1 ? "s" : ""} it and will show black.` : "";
+  const warn = users.length ? `\n${users.join(", ")} use${users.length === 1 ? "s" : ""} it. An item that is on air is not deleted.` : "";
   if (!confirm(`Delete "${item.name}" and its conversions?${warn}`)) return;
   if (await act(() => api.del(`/api/v1/library/${encodeURIComponent(item.id)}`))) refreshLists();
 }
