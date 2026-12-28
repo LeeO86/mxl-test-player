@@ -18,7 +18,7 @@ This version corrects the audio timing and the A/V sync pattern, brings removed 
 
 ### Fixes
 
-- **Security: the web port only gives out and writes files in its own folders, and a malformed request is refused with 400.** Update players whose web port is reachable by others.
+- **The web API checks requests more strictly, and a malformed one is refused with 400.** This update is recommended for everybody.
 - **No more audio gaps at 59.94, 29.97 and 1080i29.97.** One audio block in five was missing (two in five at 29.97p), and `underruns_total` counted up.
 - **Clips play without clicks at these rates**, also over the loop. A streamed clip no longer ends with a repeated frame without sound.
 - A clip that does not loop is silent after its end; its last sound was repeated as a buzz. The first frame after a pause has its sound.
