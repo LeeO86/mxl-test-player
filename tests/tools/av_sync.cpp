@@ -70,6 +70,7 @@ int main(int argc, char** argv) {
     }
     for (const auto& f : flashes) {
         if (f.sample > pos - 24000) continue;  // the audio behind it was not read
+        if (f.sample < first_sample(start) + 4800) continue;  // too little silence read before its beep
         long long best = 1ll << 40;
         for (const auto b : beeps) {
             if (std::llabs(b - f.sample) < std::llabs(best)) best = b - f.sample;
