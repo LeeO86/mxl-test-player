@@ -136,6 +136,9 @@ def readiness():
     Registry.mode = "ok"
     wait("ready after registration", lambda: http("GET", "/readyz")[0] == 200)
     expect(metric("mxl_test_player_nmos_registered") == 1, "metric nmos_registered 1")
+    # Ready means the node is accepted. Its device, sources, flows and senders follow one by one:
+    # node, device and video, audio and data with a source, a flow and a sender each.
+    wait("all resources in the registry", lambda: len(Registry.resources) == 11)
     before = {k: v["version"] for k, v in Registry.resources.items()}
     posts, health = Registry.posts, Registry.health
     wait("heartbeats", lambda: Registry.health >= health + 2, 15)
