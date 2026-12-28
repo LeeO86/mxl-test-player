@@ -15,7 +15,7 @@ cd web && npm install && npm run build && cd ..
 
 Open `http://localhost:8130`.
 
-Container images are `ghcr.io/leeo86/mxl-test-player`. Pushes to `main` publish `nightly-dev` and `git-<sha7>`. A tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y` and `X`. `nightly-dev` is the only tag that moves. The workflow is `.github/workflows/container.yaml` and the image is `docker/Dockerfile` (uid 1000).
+Container images are `ghcr.io/leeo86/mxl-test-player`. Pushes to `main` publish `nightly-dev` and `git-<sha7>`. A tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y` and `X`. `nightly-dev` is the only tag that moves. A tag must match the version in `CMakeLists.txt` and in the deployment example and needs its CHANGELOG section; the workflow then also creates the GitHub release with the image digest. The workflow is `.github/workflows/container.yaml` and the image is `docker/Dockerfile` (uid 1000).
 
 ```bash
 docker build -f docker/Dockerfile -t mxl-test-player .
@@ -23,7 +23,7 @@ docker build -f docker/Dockerfile -t mxl-test-player .
 
 ## Run on the platform
 
-The platform mounts `/Volumes/mxl`, sets uid 1000, and injects the pod IP as `NMOS_HOST_ADDRESS`. Use the pod network. Set `NMOS_SEED`, `NMOS_LABEL`, `NMOS_TAGS`, the registry and the Query API (registration port + 1), `MXL_OUTPUT_DOMAIN_DIR`, `MXL_CLEANUP_ON_EXIT=true` and a writable `/config`. `deploy/k8s/deployment.yaml` is an example. `production-up` waits for `/readyz`, which stays 503 until the Query API lists this node.
+The platform mounts `/Volumes/mxl`, sets uid 1000, and injects the pod IP as `NMOS_HOST_ADDRESS`. Use the pod network. Set `NMOS_SEED`, `NMOS_LABEL`, `NMOS_TAGS`, the registry and the Query API (registration port + 1), `MXL_OUTPUT_DOMAIN_DIR`, `MXL_CLEANUP_ON_EXIT=true` and a writable `/config`. `deploy/k8s/deployment.yaml` is an example. `/readyz` stays 503 until the registry has accepted this node.
 
 ## Settings
 
@@ -107,9 +107,19 @@ Fire a clip with `PUT /api/v1/outputs/{id}/source` (`{"type": "video", "item_id"
 
 The web UI (tabs Outputs, Source, Burn-ins, Library, Patterns, Playlists, NMOS, Status, Settings) uses only this API.
 
-Widgets: operator screens can frame one output's transport. `GET /widgets` lists them as `[{id, title, params, min_size, version}]` (`params` is a JSON schema of the query). `GET /widget/transport?output=<n>` (1 is Out 1; `min_size` 420×160) shows the output's label, format, state and what it plays, with Play/Pause/Stop, Restart, Step, Loop and the position (click to seek a video). The page uses the player's own API and posts `widget-ready` and `widget-size` to its parent. Only the pages that `WIDGET_FRAME_ANCESTORS` names may frame it; on the platform set it to `'self' https://designer.<fqdn>`. `cd web && PLAYER_API=http://<player>:8130 npm run dev` runs it against a running player.
+Widgets: operator screens can frame one output's transport. `GET /widgets` lists them as `[{id, title, params, min_size, version}]` (`params` is a JSON schema of the query). `GET /widget/transport?output=<n>` (1 is Out 1; `min_size` 420×160) shows the output's label, format, state and what it plays, with Play/Pause/Stop, Restart, Step, Loop and the position (click to seek a video). The page uses the player's own API and posts `widget-ready` and `widget-size` to its parent. Only the pages that `WIDGET_FRAME_ANCESTORS` names may frame it; for example `'self' https://screens.example.com`. `cd web && PLAYER_API=http://<player>:8130 npm run dev` runs it against a running player.
 
-`/readyz` is 200 when the process is serving and, if a registry is configured, `GET /x-nmos/query/v1.3/nodes/{id}` on the Query API returns 200.
+`/readyz` is 200 when the process is serving, every output flow is in the MXL domain and, if a registry is configured, the registry has accepted this node once since the start. Otherwise it is 503 and the body has a `reason`. The body is JSON: `{"status": "ok", "nmos_registered": true, "timing_trusted": true}`. A registry that is lost later does not change the code, only `nmos_registered` (also a metric).
+
+An upload is refused with 413 when it has more bytes than announced, 400 when it is not complete, and 507 when the library volume is full.
+
+## State
+
+`$CONFIG_DIR/state.json` holds per output the source, transport, loop, burn-ins and sender enables, and all presets and playlists. `$CONFIG_DIR/nmos_seed` exists only without `NMOS_SEED`. The files are written whole or not at all, also on a full volume. A state file that cannot be read is kept as `state.json.invalid` and the player starts without it. An import replaces what the document contains; a wrong document is refused as a whole (400). Label, format, audio channels, key mode, ANC and timecode source set in the UI are written to the file but come from the settings after a restart.
+
+## Metrics
+
+All names start with `mxl_test_player_`. Per output: `output_state` (0 stop, 1 play, 2 pause), `grains_written_total`, `underruns_total`, `loops_total`, `decode_ahead_frames`, `stream_missed_total`, `ram_clip_bytes`, `source_info`. For the process: `ram_budget_used_bytes`, `conversion_jobs`, `conversion_duration_seconds` (histogram, since the start), `library_items`, `library_bytes`, `upload_bytes_total` (received since the start), `nmos_registered`, `timing_trusted`, `build_info`.
 
 ## Tests
 
@@ -118,8 +128,10 @@ Widgets: operator screens can frame one output's transport. `GET /widgets` lists
 python3 tests/integration/lifecycle.py
 python3 tests/integration/play_loop.py
 python3 tests/integration/keying.py [--shots DIR]
+python3 tests/integration/flows.py
+python3 tests/integration/contract.py
 ```
 
 `keying.py` reads the MXL grains back with `build/player_grain_dump <domain> <flow id> <index|-N> <file>` (a lab tool built with the tests) and checks the alpha and key values.
 
-See `IMPLEMENTATION_PLAN.md` for the G1–G14 audit and `deploy/` for Compose, Kubernetes and Grafana.
+`docs/contract-conformance.md` lists the requirements of the media function contract and how the player meets them. See `IMPLEMENTATION_PLAN.md` for the G1–G14 audit and `deploy/` for Compose, Kubernetes and Grafana.

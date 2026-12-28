@@ -121,6 +121,7 @@ if(PLAYER_WITH_MXL)
 endif()
 
 set(PLAYER_SOURCES
+    src/util.cpp
     src/format.cpp
     src/uuid_util.cpp
     src/v210.cpp

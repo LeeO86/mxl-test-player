@@ -493,19 +493,23 @@ bool Output::flows_present(const OutputConfig& cfg) const {
 
 void Output::restore_flows(const OutputConfig& cfg, const VideoFormat& fmt) {
     const auto defs = flow_defs(ids_, cfg, fmt);
+    // One audio block per grain: 960 samples at 50 per second, 800 or 801 at 59.94.
+    const auto gr = fmt.grain_rate();
+    const auto largest_grain = static_cast<std::uint32_t>((48000 * static_cast<std::int64_t>(gr.den) + gr.num - 1) / gr.num);
     std::string error;
     for (const auto& [flow, def] : {std::pair{&video_, &defs.video}, {&audio_, &defs.audio}, {&data_, &defs.data}, {&key_, &defs.key}}) {
         if (def->empty() || flow->present()) continue;
         if (flow->active()) log_warn("flow " + flow->id() + " was removed from outside: created again");
         try {
             mxl_.restore_domain();
-            flow->open(mxl_, *def);
+            flow->open(mxl_, *def, flow == &audio_ ? largest_grain : 0);
         } catch (const std::exception& ex) {
             error = std::string("flow open failed: ") + ex.what();
         }
     }
     if (!error.empty() && error != flow_error_) log_error(error);  // tried again, logged once
     flow_error_ = error;
+    flows_ready_ = flows_present(cfg);
 }
 
 // The writer's side of the decode-ahead: frame `frame` of `media`, or null while it is not decoded
@@ -720,7 +724,8 @@ void Output::writer_main() {
             // Files removed from the domain while the writer still holds them: every reader has lost
             // the flow, and MXL reports nothing. The new files are new slots.
             next_flow_check = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-            if (!flows_present(cfg)) {
+            flows_ready_ = flows_present(cfg);
+            if (!flows_ready_) {
                 restore_flows(cfg, fmt);
                 fill_slots.clear();
                 key_slots.clear();

@@ -18,6 +18,23 @@
 - The first frame after a pause has its sound.
 - An upload named like `chunk-0` works, and a name longer than 200 bytes is refused with 400. Both were answered with "is the library volume full?".
 - New test `tests/integration/flows.py` (CI) for these.
+- **A stop with a registry that does not answer takes about 3 s and removes the own domain.** It ran into `SHUTDOWN_TIMEOUT_S` and left the domain behind. A stop signal during the start is handled too.
+- **IS-05: a PATCH that cannot be applied is refused** (400: another flow or domain id, a wrong type, broken JSON; 501: a scheduled activation), and nothing of it is taken. Before, all of these got 200, and `"master_enable": "no"` switched the sender off. A PATCH without an activation is only staged. The Node API also answers single resources (`/senders/<id>`), the Connection API lists ids as IS-05 says, and `transporttype` exists.
+- State files are written to a temporary file, synced and renamed: a full volume cut off `state.json`. A state file that cannot be read is kept as `state.json.invalid`, and an import with wrong content is refused before anything is changed. A preset or playlist whose `id` is not text is refused: it made every later preset start fail.
+- The MXL clean-up at start and the removal of the domain at stop run only when the domain has the player's own id and no other domain is inside.
+- **Connections that send nothing no longer block the web and NMOS ports.** About 1000 of them used up the file descriptors and `/livez` had no answer. A request now has 10 s to arrive, and with 128 open connections on a port the oldest idle one is closed for a new one, not one whose upload is still arriving. A request that is cut off is not handled.
+- Audio flows tell MXL their real block size (`maxCommitBatchSizeHint`, for example 960 at 50p instead of 480).
+- `conversion_duration_seconds` is a real histogram, and `upload_bytes_total` only goes up.
+
+### Changes
+
+- **`/readyz` stays 200 when the registry is lost later**, and no longer needs the Query API. It is 503 until the registry has accepted the node once and all output flows exist. The body is now JSON with `nmos_registered`, `timing_trusted` and, with 503, `reason` (it was the text `ok` or `not registered`).
+- New metrics `nmos_registered`, `timing_trusted` and `build_info`. The start logs an error when the host clock does not know the TAI offset.
+- The registry gets only heartbeats while nothing changes; before, every resource got a new version every 5 s. A registry that lost its content is filled again at once.
+- IS-04 senders carry the group hint of their flow.
+- The Kubernetes example drops all capabilities and uses a read-only root file system.
+- A version tag also creates the GitHub release: it checks the version, the CHANGELOG section and the deployment example, never replaces an existing image, and lists the image digest.
+- New `docs/contract-conformance.md`, new test `tests/integration/contract.py` (CI).
 
 ## 1.3.4 (2026-12-02)
 

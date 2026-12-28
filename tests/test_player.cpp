@@ -939,6 +939,21 @@ TEST_CASE("the sync beep signal beeps on the sync frame only") {
     CHECK(goertzel_amplitude(audio.data() + 960, 960, 1000.0, 48000.0) > 0.05);
 }
 
+TEST_CASE("a file that cannot be written leaves the old one") {
+    const auto dir = std::filesystem::temp_directory_path() / ("mtp-atomic-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    const auto path = (dir / "state.json").string();
+    CHECK(write_file_atomic(path, "one").empty());
+    CHECK(write_file_atomic(path, "two").empty());
+    std::string text;
+    std::ifstream(path) >> text;
+    CHECK(text == "two");
+    CHECK(std::distance(std::filesystem::directory_iterator(dir), {}) == 1);  // no temporary file left
+    CHECK_FALSE(write_file_atomic((dir / "missing" / "state.json").string(), "x").empty());
+    std::filesystem::remove(path);
+    std::filesystem::remove(dir);
+}
+
 TEST_CASE("clip audio has no gap at 59.94, over the loop and from field to field") {
     const Rational rate{60000, 1001};
     const std::int64_t frames = 100;
@@ -1290,7 +1305,7 @@ TEST_CASE("platform settings, aliases and announce address") {
     const char* env[] = {"NMOS_SEED=sport-player",
                          "HOST_ID=should-not-win",
                          "NMOS_LABEL=Sport",
-                         "NMOS_TAGS={\"urn:x-srf:production\":[\"sport-sa\"],\"urn:x-srf:function\":[\"player1\"]}",
+                         "NMOS_TAGS={\"urn:x-example:production\":[\"sport\"],\"urn:x-example:function\":[\"player1\"]}",
                          "NMOS_REGISTRY_ADDRESS=10.0.0.5",
                          "NMOS_REGISTRY_PORT=4000",
                          "NMOS_HOST_ADDRESS=10.1.2.3",
@@ -1305,7 +1320,7 @@ TEST_CASE("platform settings, aliases and announce address") {
     auto cfg = load_config("", env);
     CHECK(cfg.nmos_seed == "sport-player");
     CHECK(cfg.nmos_label == "Sport");
-    CHECK(cfg.nmos_tags["urn:x-srf:production"][0] == "sport-sa");
+    CHECK(cfg.nmos_tags["urn:x-example:production"][0] == "sport");
     CHECK(cfg.nmos_query_address == "10.0.0.5");
     CHECK(cfg.nmos_query_port == 4001);
     CHECK(cfg.nmos_host_address == "10.1.2.3");
@@ -1700,4 +1715,51 @@ TEST_CASE("stopping the server waits for its connection threads") {
         ::close(ui);
         ::close(idle);
     }
+}
+
+TEST_CASE("idle connections make room for a new request") {
+    const int port = 18571;
+    HttpServer server;
+    server.start(port, [](const HttpRequest&, HttpResponse& res) { res.set_text("{\"ok\":true}"); });
+    std::vector<int> idle;
+    for (int i = 0; i < 300; ++i) idle.push_back(connect_local(port));  // they send nothing and stay open
+    const int fd = connect_local(port);
+    REQUIRE(fd >= 0);
+    timeval tv{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    const std::string request = "GET /livez HTTP/1.1\r\nHost: x\r\n\r\n";
+    ::send(fd, request.data(), request.size(), 0);
+    char buf[64] = {};
+    CHECK(::recv(fd, buf, sizeof(buf) - 1, 0) > 0);
+    CHECK(std::string(buf).rfind("HTTP/1.1 200", 0) == 0);
+    // The oldest ones were closed, the newest are still open.
+    ::setsockopt(idle.front(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    CHECK(::recv(idle.front(), buf, sizeof(buf), 0) == 0);
+    CHECK(::recv(idle.back(), buf, sizeof(buf), MSG_DONTWAIT) < 0);
+    ::close(fd);
+    for (const int f : idle) ::close(f);
+}
+
+TEST_CASE("a running upload is not closed for silent connections") {
+    const int port = 18572;
+    HttpServer server;
+    server.start(port, [](const HttpRequest& req, HttpResponse& res) { res.set_text(std::to_string(req.body.size())); });
+    const int fd = connect_local(port);
+    REQUIRE(fd >= 0);
+    const std::string head = "PUT /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n";
+    ::send(fd, head.data(), head.size(), MSG_NOSIGNAL);
+    const std::string part(100, 'x');
+    std::vector<int> idle;
+    for (int i = 0; i < 10; ++i) {
+        ::send(fd, part.data(), part.size(), MSG_NOSIGNAL);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        for (int n = 0; n < 30; ++n) idle.push_back(connect_local(port));
+    }
+    timeval tv{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char buf[64] = {};
+    CHECK(::recv(fd, buf, sizeof(buf) - 1, 0) > 0);
+    CHECK(std::string(buf).rfind("HTTP/1.1 200", 0) == 0);
+    ::close(fd);
+    for (const int f : idle) ::close(f);
 }

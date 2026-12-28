@@ -27,6 +27,8 @@ public:
     void close();
     // Keeps it while another process writes a flow in it.
     void remove_own_domain();
+    // The domain has the player's own id: only then it is cleaned up at start and removed at stop.
+    bool own_domain() const { return domain_id_ == wanted_id_; }
     // The domain directory was removed from outside: creates it again with the same id and options.
     void restore_domain();
     const std::string& domain_dir() const { return domain_; }
@@ -36,6 +38,7 @@ public:
 private:
     std::string domain_;
     std::string domain_id_;
+    std::string wanted_id_;
     std::uint64_t history_duration_ns_ = 0;
     std::mutex restore_mu_;  // one output thread at a time
     void* instance_ = nullptr;
@@ -56,7 +59,8 @@ public:
     const std::string& id() const { return id_; }
 
     // Creates or reopens the flow. Replaces any writer already held.
-    void open(MxlSession& session, const std::string& flow_json);
+    // max_commit: the most samples write_audio() commits at once (0: MXL's default).
+    void open(MxlSession& session, const std::string& flow_json, std::uint32_t max_commit = 0);
     void close(MxlSession& session);
 
     bool write_video(std::uint64_t index, const std::uint8_t* data, std::size_t size);

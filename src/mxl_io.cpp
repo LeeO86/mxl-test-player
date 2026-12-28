@@ -105,10 +105,11 @@ void MxlSession::open(const std::string& domain_dir, const std::string& domain_i
     close();
     domain_ = domain_dir;
     history_duration_ns_ = history_duration_ns;
+    wanted_id_ = domain_id;
     domain_id_ = ensure_output_domain(domain_, domain_id, history_duration_ns);
     instance_ = mxlCreateInstance(domain_.c_str(), nullptr);
     if (!instance_) throw Error("mxlCreateInstance failed for " + domain_);
-    mxlGarbageCollectFlows(static_cast<mxlInstance>(instance_));
+    if (own_domain()) mxlGarbageCollectFlows(static_cast<mxlInstance>(instance_));
     bool tmp = false;
     if (mxlIsTmpFs(domain_.c_str(), &tmp) == MXL_STATUS_OK && !tmp) {
         log_warn("MXL domain is not on a tmpfs: " + domain_);
@@ -137,13 +138,25 @@ void MxlSession::remove_own_domain() {
         log_error("refusing to remove MXL path " + domain_);
         return;
     }
+    std::error_code ec;
+    if (!std::filesystem::exists(domain_, ec)) return;
+    // Read again now: the directory may belong to someone else since the start.
+    const auto id = nlohmann::json::parse(std::ifstream(std::filesystem::path(domain_) / "domain_def.json"), nullptr, false);
+    if (!id.is_object() || id.value("id", nlohmann::json()) != wanted_id_) {
+        log_warn("MXL domain " + domain_ + " does not have the player's own id: not removed");
+        return;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(domain_, ec)) {
+        if (!std::filesystem::exists(entry.path() / "domain_def.json", ec)) continue;
+        log_error("MXL domain " + domain_ + " contains another domain (" + entry.path().filename().string() + "): not removed");
+        return;
+    }
     // Our own writers are closed: this is another player with the same settings, started before this
     // one ended (a rolling update).
     if (has_active_writer(domain_)) {
         log_warn("domain_cleanup_skipped: another process writes a flow in " + domain_);
         return;
     }
-    std::error_code ec;
     std::filesystem::remove_all(domain_, ec);
     if (ec) log_error("failed to remove own domain " + domain_ + ": " + ec.message());
     else log_info("removed own MXL domain " + domain_);
@@ -182,7 +195,7 @@ bool MxlFlow::commit_grain() {
     return mxlFlowWriterCommitGrain(static_cast<mxlFlowWriter>(writer_), &open_->info) == MXL_STATUS_OK;
 }
 
-void MxlFlow::open(MxlSession& session, const std::string& flow_json) {
+void MxlFlow::open(MxlSession& session, const std::string& flow_json, std::uint32_t max_commit) {
     if (writer_) close(session);
     // Pull the id out of the JSON without a full parser: "id": "uuid"
     const auto key = flow_json.find("\"id\"");
@@ -192,7 +205,9 @@ void MxlFlow::open(MxlSession& session, const std::string& flow_json) {
     id_ = flow_json.substr(q1 + 1, q2 - q1 - 1);
     mxlFlowWriter w = nullptr;
     bool created = false;
-    const auto st = mxlCreateFlowWriter(static_cast<mxlInstance>(session.instance()), flow_json.c_str(), nullptr, &w, nullptr, &created);
+    const auto options = "{\"maxCommitBatchSizeHint\":" + std::to_string(max_commit) + "}";
+    const auto st = mxlCreateFlowWriter(static_cast<mxlInstance>(session.instance()), flow_json.c_str(),
+                                       max_commit > 0 ? options.c_str() : nullptr, &w, nullptr, &created);
     if (st != MXL_STATUS_OK || !w) throw Error("mxlCreateFlowWriter failed status " + std::to_string(static_cast<int>(st)) + " id " + id_);
     writer_ = w;
     data_path_ = session.domain_dir() + "/" + id_ + ".mxl-flow/data";

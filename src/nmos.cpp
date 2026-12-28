@@ -83,6 +83,22 @@ std::string http_body(const std::string& response) {
 
 bool http_ok(int code) { return code >= 200 && code < 300; }
 
+std::string trim_slash(std::string path) {
+    if (!path.empty() && path.back() == '/') path.pop_back();
+    return path;
+}
+
+// The body of /staged and /active.
+nlohmann::json sender_params(const NmosModel& m, const NmosSenderState& s, const nlohmann::json& master, const nlohmann::json& receiver,
+                             const nlohmann::json& mode, const nlohmann::json& when) {
+    return {{"sender_id", s.id},
+            {"receiver_id", receiver},
+            {"master_enable", master},
+            {"activation", {{"mode", mode}, {"requested_time", nullptr}, {"activation_time", when}}},
+            {"transport_file", {{"data", nullptr}, {"type", nullptr}}},
+            {"transport_params", nlohmann::json::array({{{"mxl_domain_id", m.domain_id}, {"mxl_flow_id", s.flow_id}}})}};
+}
+
 std::string base_href(const NmosModel& m) { return "http://" + m.host + ":" + std::to_string(m.api_port); }
 
 }  // namespace
@@ -143,17 +159,19 @@ nlohmann::json nmos_flow_json(const NmosModel& m, const NmosSenderState& s, cons
 }
 
 nlohmann::json nmos_sender_json(const NmosModel& m, const NmosSenderState& s, const std::string& version) {
+    // The group hint of the flow, so that a controller can group the senders too (BCP-002-01).
+    const auto tags = s.flow.is_object() ? s.flow.value("tags", nlohmann::json::object()) : nlohmann::json::object();
     return {{"id", s.id},
             {"version", version},
             {"label", s.label},
             {"description", s.description},
-            {"tags", nlohmann::json::object()},
+            {"tags", tags},
             {"flow_id", s.flow_id},
             {"transport", "urn:x-nmos:transport:mxl"},
             {"device_id", m.device_id},
             {"manifest_href", nullptr},
             {"interface_bindings", nlohmann::json::array()},
-            {"subscription", {{"receiver_id", nullptr}, {"active", s.master_enable}}}};
+            {"subscription", {{"receiver_id", s.receiver_id}, {"active", s.master_enable}}}};
 }
 
 NmosRegistered nmos_resources(const NmosModel& m) {
@@ -182,9 +200,22 @@ std::string NmosNode::version() const {
     return std::to_string(sec) + ":" + std::to_string(ns);
 }
 
+nlohmann::json NmosNode::versioned(nlohmann::json resource) {
+    std::lock_guard lock(versions_mu_);
+    resource.erase("version");
+    auto body = resource.dump();
+    auto& known = versions_[resource.at("id").get<std::string>()];
+    if (known.first != body) known = {std::move(body), version()};
+    resource["version"] = known.second;
+    return resource;
+}
+
 void NmosNode::update(NmosModel model) {
     {
         std::lock_guard lock(mu_);
+        for (auto& s : model.senders)
+            for (const auto& old : model_.senders)
+                if (old.id == s.id) s.receiver_id = old.receiver_id;
         model_ = std::move(model);
         dirty_ = true;
     }
@@ -198,6 +229,7 @@ void NmosNode::start(const std::string& registry_host, int registry_port, const 
     query_port_ = query_port;
     stop_ = false;
     registered_ = false;
+    was_registered_ = false;
     if (!registry_host.empty()) reg_ = std::thread([this, registry_host, registry_port] { registry_loop(registry_host, registry_port); });
 }
 
@@ -245,28 +277,78 @@ void NmosNode::registry_loop(std::string host, int port) {
     // old sender) stayed in the registry after a format change.
     NmosRegistered registered;
     bool adopted = false;  // resources of this device from an earlier run (crash, no node DELETE)
+    bool complete = false;  // the registry has everything as the model is
     std::map<std::string, std::chrono::steady_clock::time_point> delete_warned;
+    const auto set_registered = [&](bool ok) {
+        if (ok != registered_.load()) {
+            if (ok) log_info("NMOS: registered at " + host + ":" + std::to_string(port));
+            else log_warn("NMOS: registry " + host + ":" + std::to_string(port) + " lost, retrying every 5 s");
+        }
+        registered_ = ok;
+        if (ok) was_registered_ = true;
+    };
+    const auto wait = [&] {
+        // Heartbeat every 5 s; a model change (update()) or stop() wakes the loop at once.
+        std::unique_lock lock(mu_);
+        cv_.wait_for(lock, std::chrono::seconds(5), [this] { return stop_.load() || dirty_; });
+    };
     while (!stop_) {
         NmosModel m;
         {
             std::lock_guard lock(mu_);
             m = model_;
+            if (dirty_) complete = false;
             dirty_ = false;
         }
         if (!m.node_id.empty()) {
-            const auto v = version();
-            auto post = [&](const std::string& type, const nlohmann::json& data) {
-                return http_exchange(host, port, "POST", "/x-nmos/registration/v1.3/resource",
-                                     nlohmann::json{{"type", type}, {"data", data}}.dump());
+            if (complete) {
+                const int code = http_status(http_exchange(host, port, "POST", "/x-nmos/registration/v1.3/health/nodes/" + m.node_id, ""));
+                set_registered(http_ok(code));
+                if (!http_ok(code)) complete = false;
+                if (code != 404 && !http_ok(code)) {
+                    wait();
+                    continue;
+                }
+                // 404: the registry was restarted and is empty. Everything goes there again, now.
+            }
+            // The status, or 0 without an answer: a silent registry takes 2 s per request, so
+            // nothing more is sent to it in this pass, nor after stop().
+            bool answers = true;
+            const auto post = [&](const char* type, const nlohmann::json& data) {
+                if (!answers || stop_) return 0;
+                const int code = http_status(http_exchange(host, port, "POST", "/x-nmos/registration/v1.3/resource",
+                                                           nlohmann::json{{"type", type}, {"data", versioned(data)}}.dump()));
+                answers = code != 0;
+                if (!http_ok(code)) complete = false;
+                return code;
             };
-            const auto node_resp = post("node", nmos_node_json(m, v));
-            const int posted = http_status(node_resp);
-            if (http_ok(posted) && !adopted && !query_host_.empty()) {
+            if (!complete) {
+                complete = true;
+                const bool ok = http_ok(post("node", nmos_node_json(m, "")));
+                if (stop_) break;
+                set_registered(ok);
+                if (!ok) {
+                    complete = false;
+                    wait();
+                    continue;
+                }
+                post("device", nmos_device_json(m, ""));
+                for (const auto& s : m.senders) {
+                    if (http_ok(post("source", nmos_source_json(m, s, "")))) registered[s.source_id] = "sources";
+                    if (http_ok(post("flow", nmos_flow_json(m, s, "")))) registered[s.flow_id] = "flows";
+                    if (http_ok(post("sender", nmos_sender_json(m, s, "")))) registered[s.id] = "senders";
+                }
+                // A resource was refused and everything is sent again next time: only this keeps the node alive.
+                if (!complete && answers && !stop_)
+                    http_exchange(host, port, "POST", "/x-nmos/registration/v1.3/health/nodes/" + m.node_id, "");
+            }
+            if (answers && !adopted && !query_host_.empty()) {
                 // The registry may still hold this node's children from a run that ended
                 // without the node DELETE. Take them over, so the ones not in the model go.
                 // Done only when all three lists came back; otherwise again at the next pass.
                 bool all = true;
                 for (const char* type : {"sources", "flows", "senders"}) {
+                    if (!all || stop_) break;
                     const auto q = http_exchange(query_host_, query_port_, "GET",
                                                  std::string("/x-nmos/query/v1.3/") + type + "?device_id=" + m.device_id + "&paging.limit=1000", "");
                     try {
@@ -284,15 +366,11 @@ void NmosNode::registry_loop(std::string host, int port) {
                 }
                 adopted = all;
             }
-            post("device", nmos_device_json(m, v));
-            for (const auto& s : m.senders) {
-                if (http_ok(http_status(post("source", nmos_source_json(m, s, v))))) registered[s.source_id] = "sources";
-                if (http_ok(http_status(post("flow", nmos_flow_json(m, s, v))))) registered[s.flow_id] = "flows";
-                if (http_ok(http_status(post("sender", nmos_sender_json(m, s, v))))) registered[s.id] = "senders";
-            }
             // The senders now point at their current flows: remove what the model no longer has.
             for (const auto& [type, id] : nmos_stale_resources(registered, m)) {
+                if (!answers || stop_) break;
                 const int code = http_status(http_exchange(host, port, "DELETE", "/x-nmos/registration/v1.3/resource/" + type + "/" + id, ""));
+                answers = code != 0;
                 if (http_ok(code) || code == 404) {
                     registered.erase(id);
                     delete_warned.erase(id);
@@ -307,19 +385,8 @@ void NmosNode::registry_loop(std::string host, int port) {
                     }
                 }
             }
-            const auto health = http_exchange(host, port, "POST", "/x-nmos/registration/v1.3/health/nodes/" + m.node_id, "");
-            const int health_code = http_status(health);
-            bool ok = http_ok(posted) || http_ok(health_code);
-            if (ok && !query_host_.empty()) {
-                const auto q = http_exchange(query_host_, query_port_, "GET", "/x-nmos/query/v1.3/nodes/" + m.node_id, "");
-                const int qc = http_status(q);
-                ok = qc >= 200 && qc < 300;
-            }
-            registered_ = ok;
         }
-        // Heartbeat every 5 s; a model change (update()) or stop() wakes the loop at once.
-        std::unique_lock lock(mu_);
-        cv_.wait_for(lock, std::chrono::seconds(5), [this] { return stop_.load() || dirty_; });
+        wait();
     }
 }
 
@@ -336,9 +403,8 @@ void NmosNode::handle(const HttpRequest& req, HttpResponse& res) {
     }
     const auto& path = req.path;
     auto text = [&](const std::string& s) { res.set_text(s); };
-    const std::string base = "http://" + m.host + ":" + std::to_string(m.api_port);
     if (path == "/" || path == "/x-nmos" || path == "/x-nmos/") {
-        text("[{\"name\":\"node\",\"href\":\"" + base + "/x-nmos/node/\"},{\"name\":\"connection\",\"href\":\"" + base + "/x-nmos/connection/\"}]");
+        text(path == "/" ? "[\"x-nmos/\"]" : "[\"node/\",\"connection/\"]");
         return;
     }
     if (path == "/x-nmos/node/" || path == "/x-nmos/node") {
@@ -361,113 +427,138 @@ void NmosNode::handle(const HttpRequest& req, HttpResponse& res) {
         text("[\"senders/\",\"receivers/\"]");
         return;
     }
-    const std::string v = version();
     if (path == "/x-nmos/node/v1.3/self" || path == "/x-nmos/node/v1.3/self/") {
-        text(nmos_node_json(m, v).dump());
+        text(versioned(nmos_node_json(m, "")).dump());
         return;
     }
-    if (path == "/x-nmos/node/v1.3/devices" || path == "/x-nmos/node/v1.3/devices/") {
-        text(nlohmann::json::array({nmos_device_json(m, v)}).dump());
-        return;
-    }
-    auto list = [&](auto build) {
-        auto a = nlohmann::json::array();
-        for (const auto& sd : m.senders) a.push_back(build(m, sd, v));
-        return a.dump();
-    };
-    if (path == "/x-nmos/node/v1.3/senders" || path == "/x-nmos/node/v1.3/senders/" || path == "/x-nmos/connection/v1.1/single/senders" ||
-        path == "/x-nmos/connection/v1.1/single/senders/") {
-        text(list(nmos_sender_json));
-        return;
-    }
-    if (path == "/x-nmos/node/v1.3/receivers" || path == "/x-nmos/node/v1.3/receivers/" || path == "/x-nmos/connection/v1.1/single/receivers" ||
-        path == "/x-nmos/connection/v1.1/single/receivers/") {
-        text("[]");
-        return;
-    }
-    if (path == "/x-nmos/node/v1.3/sources" || path == "/x-nmos/node/v1.3/sources/") {
-        text(list(nmos_source_json));
-        return;
-    }
-    if (path == "/x-nmos/node/v1.3/flows" || path == "/x-nmos/node/v1.3/flows/") {
-        text(list(nmos_flow_json));
-        return;
-    }
-    const std::string pfx = "/x-nmos/connection/v1.1/single/senders/";
-    if (path.rfind(pfx, 0) == 0) {
-        auto rest = path.substr(pfx.size());
-        if (!rest.empty() && rest.back() == '/') rest.pop_back();
-        std::string sid = rest;
-        std::string leaf;
-        auto slash = rest.find('/');
-        if (slash != std::string::npos) {
-            sid = rest.substr(0, slash);
-            leaf = rest.substr(slash + 1);
-        }
-        const NmosSenderState* sd = nullptr;
-        for (const auto& s : m.senders)
-            if (s.id == sid) sd = &s;
-        if (!sd) {
-            res.status = 404;
-            text("{\"error\":\"unknown sender\"}");
-            return;
-        }
-        auto params = [&]() {
-            return std::string("{\"sender_id\":\"") + sd->id + "\",\"master_enable\":" + (sd->master_enable ? "true" : "false") +
-                   ",\"activation\":{\"mode\":null,\"requested_time\":null,\"activation_time\":null},\"transport_file\":{\"data\":null,\"type\":null},\"transport_params\":[{\"mxl_domain_id\":\"" +
-                   m.domain_id + "\",\"mxl_flow_id\":\"" + sd->flow_id + "\"}]}";
-        };
-        if (leaf.empty()) {
-            text(std::string("{\"id\":\"") + sd->id + "\",\"device_id\":\"" + m.device_id + "\",\"transport\":\"urn:x-nmos:transport:mxl\",\"interface_bindings\":[]}");
-            return;
-        }
-        if (leaf == "transportfile") {
-            res.status = 404;
-            text("{\"error\":\"MXL senders have no transport file\"}");
-            return;
-        }
-        if (leaf == "constraints") {
-            text("[{\"mxl_domain_id\":{\"enum\":[\"" + m.domain_id + "\"]},\"mxl_flow_id\":{\"enum\":[\"" + sd->flow_id + "\"]}}]");
-            return;
-        }
-        if (leaf == "active" || leaf == "staged") {
-            if (req.method == "GET") {
-                text(params());
-                return;
-            }
-            if ((req.method == "PATCH" || req.method == "PUT") && leaf == "staged") {
-                const std::string body(req.body.begin(), req.body.end());
-                const bool has_master = body.find("\"master_enable\"") != std::string::npos;
-                bool enable = sd->master_enable;
-                if (has_master) enable = body.find("\"master_enable\":true") != std::string::npos || body.find("\"master_enable\": true") != std::string::npos;
-                const bool activate = body.find("activate_immediate") != std::string::npos || body.find("\"mode\":\"activate\"") != std::string::npos;
-                if (has_master && (activate || body.find("activation") == std::string::npos)) {
-                    {
-                        std::lock_guard lock(mu_);
-                        for (auto& s : model_.senders)
-                            if (s.id == sid) s.master_enable = enable;
-                        dirty_ = true;  // subscription.active goes to the registry now
-                    }
-                    cv_.notify_all();
-                    if (on_master) on_master(sid, enable);
-                }
-                // Reflect the updated value.
-                NmosSenderState copy = *sd;
-                copy.master_enable = enable;
-                sd = nullptr;
-                text(std::string("{\"sender_id\":\"") + copy.id + "\",\"master_enable\":" + (copy.master_enable ? "true" : "false") +
-                     ",\"activation\":{\"mode\":\"activate_immediate\",\"requested_time\":null,\"activation_time\":\"" + v +
-                     "\"},\"transport_file\":{\"data\":null,\"type\":null},\"transport_params\":[{\"mxl_domain_id\":\"" + m.domain_id +
-                     "\",\"mxl_flow_id\":\"" + copy.flow_id + "\"}]}");
-                return;
-            }
-        }
+    const auto not_found = [&] {
         res.status = 404;
-        text("{\"error\":\"not found\"}");
-        return;
+        text("{\"code\":404,\"error\":\"not found\",\"debug\":null}");
+    };
+    // "/<type>" is the list, "/<type>/<id>" one of them.
+    const std::string node_api = "/x-nmos/node/v1.3/";
+    if (path.rfind(node_api, 0) == 0) {
+        const auto parts = split(trim_slash(path.substr(node_api.size())), '/');
+        auto all = nlohmann::json::array();
+        if (parts[0] == "devices") all.push_back(nmos_device_json(m, ""));
+        else if (parts[0] == "sources") for (const auto& s : m.senders) all.push_back(nmos_source_json(m, s, ""));
+        else if (parts[0] == "flows") for (const auto& s : m.senders) all.push_back(nmos_flow_json(m, s, ""));
+        else if (parts[0] == "senders") for (const auto& s : m.senders) all.push_back(nmos_sender_json(m, s, ""));
+        else if (parts[0] != "receivers") return not_found();
+        for (auto& r : all) r = versioned(std::move(r));
+        if (parts.size() == 1) return text(all.dump());
+        for (const auto& r : all)
+            if (parts.size() == 2 && r.at("id") == parts[1]) return text(r.dump());
+        return not_found();
+    }
+    const std::string single = "/x-nmos/connection/v1.1/single/";
+    if (path.rfind(single, 0) == 0) {
+        const auto parts = split(trim_slash(path.substr(single.size())), '/');
+        if (parts.size() == 1 && parts[0] == "receivers") return text("[]");
+        if (parts[0] != "senders" || parts.size() > 3) return not_found();
+        if (parts.size() == 1) {
+            auto ids = nlohmann::json::array();
+            for (const auto& s : m.senders) ids.push_back(s.id + "/");
+            return text(ids.dump());
+        }
+        for (const auto& s : m.senders)
+            if (s.id == parts[1]) return handle_sender(req, res, m, s, parts.size() == 3 ? parts[2] : "");
+    }
+    not_found();
+}
+
+void NmosNode::handle_sender(const HttpRequest& req, HttpResponse& res, const NmosModel& m, const NmosSenderState& s, const std::string& leaf) {
+    using nlohmann::json;
+    const auto answer = [&](const json& j) { res.set_text(j.dump()); };
+    if (leaf.empty()) return answer({"constraints/", "staged/", "active/", "transportfile/", "transporttype/"});
+    if (leaf == "transporttype") return answer("urn:x-nmos:transport:mxl");
+    if (leaf == "constraints")
+        return answer(json::array({{{"mxl_domain_id", {{"enum", {m.domain_id}}}}, {"mxl_flow_id", {{"enum", {s.flow_id}}}}}}));
+    if (leaf == "staged" && (req.method == "PATCH" || req.method == "PUT")) return patch_staged(req, res, m, s);
+    if (leaf == "staged" || leaf == "active") {
+        json master = s.master_enable;
+        json receiver = s.receiver_id;
+        json mode = nullptr;
+        json when = nullptr;
+        std::lock_guard lock(mu_);
+        if (const auto it = staged_.find(s.id); leaf == "staged" && it != staged_.end()) {
+            if (!it->second.master_enable.is_null()) master = it->second.master_enable;
+            if (!it->second.receiver_id.is_discarded()) receiver = it->second.receiver_id;
+        }
+        if (const auto it = activated_.find(s.id); leaf == "active" && it != activated_.end()) {
+            mode = "activate_immediate";
+            when = it->second;
+        }
+        return answer(sender_params(m, s, master, receiver, mode, when));
     }
     res.status = 404;
-    text("{\"error\":\"not found\"}");
+    answer({{"code", 404}, {"error", leaf == "transportfile" ? "MXL senders have no transport file" : "not found"}, {"debug", nullptr}});
+}
+
+// Takes the whole PATCH or, with an error, nothing of it.
+void NmosNode::patch_staged(const HttpRequest& req, HttpResponse& res, const NmosModel& m, NmosSenderState s) {
+    using nlohmann::json;
+    const auto refuse = [&](int code, const std::string& why) {
+        res.status = code;
+        res.set_text(json{{"code", code}, {"error", why}, {"debug", nullptr}}.dump());
+    };
+    if (json_too_deep({reinterpret_cast<const char*>(req.body.data()), req.body.size()})) return refuse(400, "more than 64 nested levels");
+    const auto body = json::parse(req.body.begin(), req.body.end(), nullptr, false);
+    if (!body.is_object()) return refuse(400, "the body is not a JSON object");
+    json mode = nullptr;
+    json master = nullptr;
+    json receiver(json::value_t::discarded);
+    for (const auto& [key, value] : body.items()) {
+        if (key == "master_enable") {
+            if (!value.is_boolean()) return refuse(400, "master_enable is not a boolean");
+            master = value;
+        } else if (key == "receiver_id") {
+            if (!value.is_null() && !value.is_string()) return refuse(400, "receiver_id is not an id or null");
+            receiver = value;
+        } else if (key == "activation") {
+            if (!value.is_object()) return refuse(400, "activation is not an object");
+            mode = value.contains("mode") ? value.at("mode") : json(nullptr);
+            if (mode == "activate_scheduled_absolute" || mode == "activate_scheduled_relative") return refuse(501, "scheduled activations are not supported");
+            if (!mode.is_null() && mode != "activate_immediate") return refuse(400, "unknown activation mode");
+        } else if (key == "transport_params") {
+            if (!value.is_array() || value.size() > 1) return refuse(400, "transport_params is not a list of one object");
+            for (const auto& leg : value) {
+                if (!leg.is_object()) return refuse(400, "transport_params is not a list of one object");
+                for (const auto& [name, v] : leg.items()) {
+                    const bool domain = name == "mxl_domain_id";
+                    if (!domain && name != "mxl_flow_id") return refuse(400, "unknown transport parameter " + name);
+                    if (v != "auto" && v != (domain ? m.domain_id : s.flow_id)) return refuse(400, name + " of a sender cannot be changed");
+                }
+            }
+        } else if (!(key == "sender_id" && value == s.id) && key != "transport_file") {  // both are in the answer of a GET
+            return refuse(400, "unknown property " + key);
+        }
+    }
+    json when = nullptr;
+    bool enable = s.master_enable;
+    {
+        std::lock_guard lock(mu_);
+        auto& staged = staged_.try_emplace(s.id, Staged{nullptr, json(json::value_t::discarded)}).first->second;
+        if (!master.is_null()) staged.master_enable = master;
+        if (!receiver.is_discarded()) staged.receiver_id = receiver;
+        if (!staged.master_enable.is_null()) enable = staged.master_enable.get<bool>();
+        if (!staged.receiver_id.is_discarded()) s.receiver_id = staged.receiver_id;
+        if (!mode.is_null()) {
+            for (auto& sender : model_.senders) {
+                if (sender.id != s.id) continue;
+                sender.master_enable = enable;
+                sender.receiver_id = s.receiver_id;
+            }
+            staged_.erase(s.id);
+            when = activated_[s.id] = version();
+            dirty_ = true;  // the subscription goes to the registry now
+        }
+    }
+    if (!mode.is_null()) {
+        cv_.notify_all();
+        if (on_master) on_master(s.id, enable);
+    }
+    res.set_text(sender_params(m, s, enable, s.receiver_id, mode, when).dump());
 }
 
 }  // namespace mtp
