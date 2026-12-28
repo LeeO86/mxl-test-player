@@ -177,6 +177,7 @@ def nmos():
     for name, body, wanted in (
         ("broken JSON", b"{", 400),
         ("a list", [], 400),
+        ("deep JSON", b'{"transport_params":' + b"[" * 100000 + b"]" * 100000 + b"}", 400),
         ("master_enable as text", {"master_enable": "no", "activation": now}, 400),
         ("another flow", {"master_enable": False, "transport_params": [{"mxl_flow_id": sender}], "activation": now}, 400),
         ("unknown property", {"master_enable": False, "x": 1, "activation": now}, 400),
@@ -205,9 +206,12 @@ def nmos():
 
 def state(work):
     before = http("GET", "/api/v1/config/export")[1]["state"]
-    for name, doc in (("a number", 5), ("a list", []), ("nothing known", {"a": 1}), ("a wrong type", {"outputs": [{"transport": 5}]})):
+    for name, doc in (("a number", 5), ("a list", []), ("nothing known", {"a": 1}), ("a wrong type", {"outputs": [{"transport": 5}]}),
+                      ("a preset with a number as id", {"presets": [{"id": 5}]})):
         code = http("POST", "/api/v1/config/import", doc)[0]
         expect(code == 400 and http("GET", "/api/v1/config/export")[1]["state"] == before, f"import of {name} refused: {code}")
+    codes = [http("POST", f"/api/v1/{kind}", {"id": 5, "name": "x"})[0] for kind in ("presets", "playlists")]
+    expect(codes == [400, 400] and http("GET", "/api/v1/config/export")[1]["state"] == before, f"a number as id refused: {codes}")
     text = http("GET", "/metrics")[1]
     names = {line.split("{")[0].split(" ")[0] for line in text.splitlines() if line and line[0] != "#"}
     types = {line.split()[2] for line in text.splitlines() if line.startswith("# TYPE")}

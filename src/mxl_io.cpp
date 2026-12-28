@@ -138,12 +138,6 @@ void MxlSession::remove_own_domain() {
         log_error("refusing to remove MXL path " + domain_);
         return;
     }
-    // Our own writers are closed: this is another player with the same settings, started before this
-    // one ended (a rolling update).
-    if (has_active_writer(domain_)) {
-        log_warn("domain_cleanup_skipped: another process writes a flow in " + domain_);
-        return;
-    }
     std::error_code ec;
     if (!std::filesystem::exists(domain_, ec)) return;
     // Read again now: the directory may belong to someone else since the start.
@@ -155,6 +149,12 @@ void MxlSession::remove_own_domain() {
     for (const auto& entry : std::filesystem::directory_iterator(domain_, ec)) {
         if (!std::filesystem::exists(entry.path() / "domain_def.json", ec)) continue;
         log_error("MXL domain " + domain_ + " contains another domain (" + entry.path().filename().string() + "): not removed");
+        return;
+    }
+    // Our own writers are closed: this is another player with the same settings, started before this
+    // one ended (a rolling update).
+    if (has_active_writer(domain_)) {
+        log_warn("domain_cleanup_skipped: another process writes a flow in " + domain_);
         return;
     }
     std::filesystem::remove_all(domain_, ec);

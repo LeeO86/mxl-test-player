@@ -1739,3 +1739,27 @@ TEST_CASE("idle connections make room for a new request") {
     ::close(fd);
     for (const int f : idle) ::close(f);
 }
+
+TEST_CASE("a running upload is not closed for silent connections") {
+    const int port = 18572;
+    HttpServer server;
+    server.start(port, [](const HttpRequest& req, HttpResponse& res) { res.set_text(std::to_string(req.body.size())); });
+    const int fd = connect_local(port);
+    REQUIRE(fd >= 0);
+    const std::string head = "PUT /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n";
+    ::send(fd, head.data(), head.size(), MSG_NOSIGNAL);
+    const std::string part(100, 'x');
+    std::vector<int> idle;
+    for (int i = 0; i < 10; ++i) {
+        ::send(fd, part.data(), part.size(), MSG_NOSIGNAL);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        for (int n = 0; n < 30; ++n) idle.push_back(connect_local(port));
+    }
+    timeval tv{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char buf[64] = {};
+    CHECK(::recv(fd, buf, sizeof(buf) - 1, 0) > 0);
+    CHECK(std::string(buf).rfind("HTTP/1.1 200", 0) == 0);
+    ::close(fd);
+    for (const int f : idle) ::close(f);
+}

@@ -174,6 +174,9 @@ void App::Impl::save_state() {
     state_error = error;
 }
 
+// Presets and playlists are looked up by their id: one that is no text would make every lookup fail.
+static bool has_bad_id(const json& entry) { return entry.contains("id") && !entry.at("id").is_string(); }
+
 // Throws when a value has the wrong type, before anything of it is used.
 static void check_state(const json& j) {
     if (!j.is_object()) throw Error("the state is not a JSON object");
@@ -215,6 +218,9 @@ void App::Impl::apply_state(const json& state) {
     json j = state;
     if (j.contains("presets") && j["presets"].is_array()) presets = j["presets"].get<std::vector<json>>();
     if (j.contains("playlists") && j["playlists"].is_array()) playlists = j["playlists"].get<std::vector<json>>();
+    // From a state file of an older version, which took such ids.
+    std::erase_if(presets, has_bad_id);
+    std::erase_if(playlists, has_bad_id);
     if (!j.contains("outputs")) return;
     int i = 0;
     for (const auto& o : j["outputs"]) {
@@ -459,6 +465,9 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             auto doc = body_json();
             json state = doc.contains("state") ? doc.at("state") : doc;
             check_state(state);
+            for (const char* key : {"presets", "playlists"})
+                for (const auto& e : state.value(key, json::array()))
+                    if (has_bad_id(e)) throw Error("an id in " + std::string(key) + " is not text");
             if (!state.contains("outputs") && !state.contains("presets") && !state.contains("playlists")) throw Error("no outputs, presets or playlists in it");
             apply_state(state);
             save_state();
@@ -784,6 +793,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
         }
         if (path == "/api/v1/presets" && req.method == "POST") {
             auto b = body_json();
+            if (has_bad_id(b)) throw Error("id is not text");
             if (!b.contains("id")) b["id"] = uuid_v5(node, b.value("name", "preset")).str();
             b["builtin"] = false;
             presets.push_back(b);
@@ -804,6 +814,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
         }
         if (path == "/api/v1/playlists" && req.method == "POST") {
             auto b = body_json();
+            if (has_bad_id(b)) throw Error("id is not text");
             if (!b.contains("id")) b["id"] = uuid_v5(node, std::to_string(playlists.size()) + b.value("name", "pl")).str();
             playlists.push_back(b);
             save_state();
@@ -924,7 +935,7 @@ App::App(Config cfg) : impl_(new Impl(std::move(cfg))) {
         }
     });
     if (!timing_trusted())
-        log_warn("the host's TAI offset is " + std::to_string(host_tai_offset()) + " s, not 37: grain times are wrong, check the time service");
+        log_error("the host's TAI offset is " + std::to_string(host_tai_offset()) + " s, not 37: grain times are wrong, check the time service");
     log_info("web :" + std::to_string(impl_->cfg.web_port) + " nmos :" + std::to_string(impl_->cfg.nmos_port));
 }
 

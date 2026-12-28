@@ -52,7 +52,8 @@ private:
     void accept_loop();
     void serve(int fd);
     void end_conn(int fd);
-    enum class Conn { Waiting, WebSocket, Busy };  // Waiting: the request is not complete
+    // Closed for a new connection in this order: no complete header, body not complete, web UI; Busy never.
+    enum class Conn { Waiting, Receiving, WebSocket, Busy };
     void set_conn(int fd, Conn state);
     bool close_oldest();
     void add_ws(const std::shared_ptr<WsClient>& client);
@@ -68,7 +69,7 @@ private:
     std::mutex conns_mu_;
     std::condition_variable conns_cv_;
     struct ConnInfo {
-        std::uint64_t number = 0;  // counts up, the oldest has the lowest
+        std::uint64_t number = 0;  // counts up; the lowest is the oldest, in Receiving the one silent for longest
         Conn state = Conn::Waiting;
         bool closing = false;
     };

@@ -217,10 +217,14 @@ void HttpServer::end_conn(int fd) {
 
 void HttpServer::set_conn(int fd, Conn state) {
     std::lock_guard lock(conns_mu_);
-    if (const auto it = conns_.find(fd); it != conns_.end()) it->second.state = state;
+    if (const auto it = conns_.find(fd); it != conns_.end()) {
+        it->second.state = state;
+        if (state == Conn::Receiving) it->second.number = ++accepted_;
+    }
 }
 
-// Ends the oldest connection without a complete request, else the oldest web UI (it reconnects).
+// Ends the oldest connection without a complete request (a body that still arrives comes after the
+// silent ones), else the oldest web UI (it reconnects).
 // Its serve() thread closes it. False when every connection is being answered.
 bool HttpServer::close_oldest() {
     std::lock_guard lock(conns_mu_);
@@ -392,6 +396,7 @@ void HttpServer::serve(int fd) {
     }
     req.body.assign(rest.begin(), rest.end());
     while (req.body.size() < content_length) {
+        set_conn(fd, Conn::Receiving);  // again after every part
         const ssize_t n = recv(fd, buf, sizeof(buf), 0);
         if (n <= 0) {  // cut off: a part of a body is not handled
             end_conn(fd);
@@ -417,6 +422,8 @@ void HttpServer::serve(int fd) {
     else if (res.status == 409) status_text = "Conflict";
     else if (res.status == 413) status_text = "Payload Too Large";
     else if (res.status == 500) status_text = "Error";
+    else if (res.status == 501) status_text = "Not Implemented";
+    else if (res.status == 503) status_text = "Service Unavailable";
     else if (res.status == 507) status_text = "Insufficient Storage";
     std::ostringstream os;
     os << "HTTP/1.1 " << res.status << " " << status_text << "\r\n";

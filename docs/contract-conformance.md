@@ -56,7 +56,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-1, HLT-5, STA-4, STA-12, E
 | --- | --- | --- |
 | TIM-1 | met | `mxlGetCurrentIndex()` in the writer of `src/output.cpp`; audio from the same index |
 | TIM-2 | met | No own clock |
-| TIM-3 | met | `timing_trusted()` in `src/util.hpp`: log line, `/readyz`, metric. Not tested on a host with a wrong offset |
+| TIM-3 | met | `timing_trusted()` in `src/util.hpp`: `ERROR` log line, `/readyz`, metric. Not tested on a host with a wrong offset |
 | TIM-4 | met | One thread writes video, audio, data and key of an output with one index; `flows.py` measures flash and beep: 1 sample |
 | TIM-5 | not applicable | No inputs, so no processing delay |
 
@@ -112,7 +112,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-1, HLT-5, STA-4, STA-12, E
 | HLT-1 | gap | It never depends on an outside system, but it does not look at the media threads either |
 | HLT-2 | met | `contract.py`, `lifecycle.py` |
 | HLT-3 | met | No inputs |
-| HLT-4 | met | `tests/integration/slow_ui.py`; unit test and lab with 1200 idle connections and 1024 file descriptors |
+| HLT-4 | met | `tests/integration/slow_ui.py`; unit test and lab with 1200 idle connections and 1024 file descriptors. The web and the NMOS port each have their own limit of 128 |
 | HLT-5 | gap | The web port opens only after the library was read. Not measured with a large library |
 | HLT-6 | met | README "Exit codes"; lab: 75, 78, 143 |
 
@@ -121,7 +121,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-1, HLT-5, STA-4, STA-12, E
 | Requirement | Status | Evidence or reason |
 | --- | --- | --- |
 | SHD-1 | met | `lifecycle.py`, `contract.py` |
-| SHD-2 | met | `MxlSession::remove_own_domain()`; `contract.py` (another id, another domain inside) |
+| SHD-2 | met | `MxlSession::remove_own_domain()`; `contract.py` (another id, another domain inside), `flows.py` (a second player with the same settings) |
 | SHD-3 | met | `stop_children()` ends ffmpeg; not tested by hand in this round |
 | SHD-4 | met | `contract.py`: a registry that never answers, 3 s |
 | SHD-5 | met | Lab: SIGKILL, then start: same ids, new flows. `tests/integration/stale_sender.py` for the registry. After a failed start (exit 75) the domain directory stays until the next clean stop |

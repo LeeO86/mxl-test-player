@@ -502,6 +502,7 @@ void NmosNode::patch_staged(const HttpRequest& req, HttpResponse& res, const Nmo
         res.status = code;
         res.set_text(json{{"code", code}, {"error", why}, {"debug", nullptr}}.dump());
     };
+    if (json_too_deep({reinterpret_cast<const char*>(req.body.data()), req.body.size()})) return refuse(400, "more than 64 nested levels");
     const auto body = json::parse(req.body.begin(), req.body.end(), nullptr, false);
     if (!body.is_object()) return refuse(400, "the body is not a JSON object");
     json mode = nullptr;
