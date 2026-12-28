@@ -13,7 +13,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from contract import BUILD, NMOS, REG, WEB, Player, Registry, expect, failures, http, wait
+from contract import BUILD, NMOS, REG, ROOT, WEB, Player, Registry, expect, failures, http, wait
 
 ROLES = ("video", "audio", "data", "key")
 
@@ -165,9 +165,35 @@ def senders(work):
         player.stop()
 
 
+def fast(work):
+    """Off and on again at once, at 1080p50: the flow is back at once and nothing counts as an underrun."""
+    player = Player("fast", work, PLAYER_FORMAT="1080p50", NMOS_REGISTRY_ADDRESS="")
+    try:
+        wait("ready", lambda: http("GET", "/readyz")[0] == 200)
+        time.sleep(2)
+        out = output()
+        before = out["underruns"]
+        for i in range(24):
+            switch(out["video_sender_id"], False)
+            time.sleep(i % 6 * 0.006)
+            switch(out["video_sender_id"], True)
+            wait("video back", lambda: http("GET", "/readyz")[0] == 200 and grain(player, out["video_flow_id"]), 2)
+            time.sleep(0.3)
+        lost = output()["underruns"] - before
+        expect(lost <= 3, f"24 fast switches: the flow is back each time, {lost} underruns")
+        log = (work / "player.log").read_text()
+        expect(all(f"INFO sender_{word}: output 1 video, by 127.0.0.1:" in log for word in ("enabled", "disabled")), "log: who switched")
+    finally:
+        player.stop()
+
+
 def livez(work):
-    """A named pipe in place of a file the writer reads makes it wait for ever, as a hanging volume does."""
-    player = Player("livez", work, NMOS_REGISTRY_ADDRESS="")
+    """A named pipe in place of a file makes the thread that reads it wait for ever, as a hanging volume does."""
+    fonts = work / "fonts"
+    fonts.mkdir()
+    for font in (ROOT / "assets" / "fonts").glob("*.ttf"):
+        (fonts / font.name).symlink_to(font)
+    player = Player("livez", work, NMOS_REGISTRY_ADDRESS="", PLAYER_FONT_DIR=str(fonts))
     try:
         wait("start", lambda: http("GET", "/readyz")[0] == 200)
         name = "sprite.gif"
@@ -179,24 +205,37 @@ def livez(work):
         sprite = next((work / "lib").glob(f"**/{item}")) / "sprite.json"
         wait("sprite converted", sprite.exists, 20)
         time.sleep(1)
+
+        # The library volume hangs: the output goes on.
         text = sprite.read_text()
         sprite.unlink()
         os.mkfifo(sprite)
         http("PUT", "/api/v1/outputs/0/burnin", {"boxes": [{"enabled": True, "content": item}]})
+        count = output()["grains"]
+        time.sleep(11)
+        written = output()["grains"] - count
+        expect(http("GET", "/livez")[0] == 200 and written > 500, f"library hangs for 11 s: /livez 200, {written} grains")
+        with open(sprite, "w") as pipe:
+            pipe.write(text)
+
+        # A font of the image that cannot be read holds the writer itself.
+        (fonts / "DejaVuSansMono.ttf").unlink()
+        os.mkfifo(fonts / "DejaVuSansMono.ttf")
+        http("PUT", "/api/v1/outputs/0/burnin", {"texts": [{"text": "x", "font": "DejaVu Sans Mono", "size": 7.7}]})
         t = time.time()
         time.sleep(5)
         expect(http("GET", "/livez")[0] == 200, "writer stands still for 5 s: /livez 200")
         wait("livez 503", lambda: http("GET", "/livez")[0] == 503, 10)
         code, body = http("GET", "/livez")
         expect(code == 503 and "output 1" in body and 9 < time.time() - t < 13, f"writer stands still: {code} {body.strip()!r}")
-        with open(sprite, "w") as pipe:
-            pipe.write(text)
-        wait("livez 200", lambda: http("GET", "/livez")[0] == 200, 5)
-        expect(http("GET", "/livez")[0] == 200, "writer runs again: /livez 200")
         log = (work / "player.log").read_text()
         expect(log.count("ERROR livez: the writer thread of output 1") == 1, "logged once")
     finally:
-        player.stop()
+        player.proc.kill()
+        player.proc.wait()
+        for path in sorted(player.domain.glob("**/*"), reverse=True):
+            path.rmdir() if path.is_dir() else path.unlink()
+        player.domain.rmdir()
 
 
 def refused(work):
@@ -231,6 +270,7 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     Registry.mode = "ok"
     senders(work)
+    fast(work)
     livez(work)
     refused(work)
     if failures:

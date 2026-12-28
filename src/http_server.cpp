@@ -408,6 +408,7 @@ void HttpServer::serve(int fd) {
     set_conn(fd, Conn::Busy);
     HttpResponse res;
     try {
+        req.client = peer_of(fd);
         if (handler_) handler_(req, res);
     } catch (const std::exception& ex) {
         res.status = 500;

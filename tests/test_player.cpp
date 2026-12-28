@@ -1529,6 +1529,10 @@ TEST_CASE("output domain is created once and not overwritten") {
     CHECK(std::filesystem::last_write_time(def) == first);
     CHECK(ensure_output_domain(dir.string(), "11111111-1111-5111-8111-111111111111", 1000000000ull, true) ==
           "11111111-1111-5111-8111-111111111111");
+    // The same id in capital letters is the same id.
+    std::ofstream(def) << R"({"id": "aaaaaaaa-1111-5111-8111-111111111111"})";
+    CHECK(ensure_output_domain(dir.string(), "AAAAAAAA-1111-5111-8111-111111111111", 1000000000ull, true) ==
+          "aaaaaaaa-1111-5111-8111-111111111111");
     std::filesystem::remove_all(dir);
 }
 

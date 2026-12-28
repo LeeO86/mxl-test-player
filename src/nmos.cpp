@@ -2,6 +2,7 @@
 
 #include "process.hpp"
 #include "util.hpp"
+#include "uuid_util.hpp"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -527,7 +528,7 @@ void NmosNode::patch_staged(const HttpRequest& req, HttpResponse& res, const Nmo
                 for (const auto& [name, v] : leg.items()) {
                     const bool domain = name == "mxl_domain_id";
                     if (!domain && name != "mxl_flow_id") return refuse(400, "unknown transport parameter " + name);
-                    if (v != "auto" && v != (domain ? m.domain_id : s.flow_id)) return refuse(400, name + " of a sender cannot be changed");
+                    if (v != "auto" && !(v.is_string() && same_uuid(v.get<std::string>(), domain ? m.domain_id : s.flow_id))) return refuse(400, name + " of a sender cannot be changed");
                 }
             }
         } else if (!(key == "sender_id" && value == s.id) && key != "transport_file") {  // both are in the answer of a GET
@@ -556,7 +557,7 @@ void NmosNode::patch_staged(const HttpRequest& req, HttpResponse& res, const Nmo
     }
     if (!mode.is_null()) {
         cv_.notify_all();
-        if (on_master) on_master(s.id, enable);
+        if (on_master) on_master(s.id, enable, req.client);
     }
     res.set_text(sender_params(m, s, enable, s.receiver_id, mode, when).dump());
 }
