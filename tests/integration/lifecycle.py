@@ -125,7 +125,7 @@ def main():
             "SHUTDOWN_TIMEOUT_S": "8",
             "NMOS_SEED": "life-player",
             "NMOS_LABEL": "Life",
-            "NMOS_TAGS": '{"urn:x-srf:production":["life"],"urn:x-srf:function":["player"]}',
+            "NMOS_TAGS": '{"urn:x-example:production":["life"],"urn:x-example:function":["player"]}',
             "NMOS_HOST_ADDRESS": "10.9.8.7",
             "NMOS_REGISTRY_ADDRESS": "127.0.0.1",
             "NMOS_REGISTRY_PORT": str(REG),
@@ -222,7 +222,7 @@ def main():
         self_doc = json.loads(nmos.read())
         if "10.9.8.7" not in self_doc.get("href", "") or self_doc.get("hostname") != "10.9.8.7":
             raise SystemExit(f"announced a name instead of the address: {self_doc}")
-        if "urn:x-srf:production" not in self_doc.get("tags", {}):
+        if "urn:x-example:production" not in self_doc.get("tags", {}):
             raise SystemExit(f"tags missing: {self_doc.get('tags')}")
 
         proc.send_signal(signal.SIGTERM)

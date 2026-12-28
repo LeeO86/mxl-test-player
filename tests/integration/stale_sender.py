@@ -151,7 +151,7 @@ def main():
             print(f"{name}: deleted {sorted(store.deleted)}")
             return prev, cur
 
-        # The case seen on small: Out 2 from v210 to v210a. Same sender, new flow, old flow deleted.
+        # Out 2 from v210 to v210a. Same sender, new flow, old flow deleted.
         prev, cur = step("v210 -> v210a", {"key_mode": "v210a"})
         assert cur["video_flow_id"] != prev["video_flow_id"]
         assert f"flows/{prev['video_flow_id']}" in store.deleted, store.deleted

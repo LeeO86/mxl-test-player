@@ -401,11 +401,15 @@ is kept (configurable retention) so changing the platform format later is possib
 - Senders write into the player's own domain only. `domain_def.json` and
   `options.json` are written when the directory is created and are not rewritten
   on later starts. A different id already in `domain_def.json` is logged
-  (`domain_id_mismatch`) and kept, not overwritten; NMOS announces that id.
+  (`domain_id_mismatch`) and kept, not overwritten; NMOS announces that id. The player then
+  writes its flows there, but runs no MXL clean-up at start and does not remove the directory
+  at stop, nor when another domain is inside it.
 - A flow, or the whole domain, that is removed from outside is created again with the same
   ids within about half a second (checked every 500 ms).
 - There are no receivers. IS-05 applies to senders: a staged PATCH with
-  `master_enable` and `activate_immediate` starts or stops that flow.
+  `master_enable` and `activate_immediate` starts or stops that flow; without an activation it
+  is only staged. A PATCH that cannot be applied (another flow or domain id, a wrong type, an
+  unknown property) gets 400 and a scheduled activation 501, and nothing of it is taken.
   `master_enable: false` stops writing. The active enable flags are restored
   from the state file after a restart.
 - Active IS-05 transport parameters are `mxl_domain_id` and `mxl_flow_id`.
@@ -417,7 +421,8 @@ is kept (configurable retention) so changing the platform format later is possib
   and IS-05 `mxl_flow_id` move to the new flow, and the old Flow is DELETEd from
   the registry (senders first, then flows, then sources). An output that drops
   its ANC or key flow DELETEs that sender, flow and source. The registry is
-  updated at once, not at the next 5 s heartbeat. Releasing the old MXL writer
+  updated at once, not at the next 5 s heartbeat. Between changes only heartbeats are sent,
+  and the versions stay the same; a 404 to a heartbeat registers everything again. Releasing the old MXL writer
   removes the old flow from the own domain. After a run that ended without the
   node DELETE, the next start reads the device's resources from the Query API
   and DELETEs the ones it no longer offers.
@@ -463,8 +468,11 @@ is kept (configurable retention) so changing the platform format later is possib
   `POST /api/v1/config/import` restores that operator state. It does not change
   ports, the registry, or the seed.
 - `/livez` is 200 while the process is running. `/readyz` is 200 when the
-  process is serving and, if `NMOS_REGISTRY_ADDRESS` is set, the Query API lists
-  this node. Otherwise `/readyz` is 503.
+  process is serving, every output flow is in the domain and, if `NMOS_REGISTRY_ADDRESS` is
+  set, the Registration API has accepted this node at least once since the start. Otherwise it is
+  503 with a `reason`. A registry that is lost later does not change the code; the body has
+  `"nmos_registered": false` and the metric `nmos_registered` is 0. `timing_trusted` is false when
+  the host clock does not know the TAI offset (37 s).
 - Unauthenticated by design (lab network). Upload size limit configurable
   (default 20 GB); the platform ingress must allow it.
 
@@ -544,7 +552,7 @@ Deployment: pod network; MXL root `hostPath`; library on a PVC (or hostPath) siz
 for the media (documented); `/config` volume; uid 1000; CPU and memory requests
 documented per output count and format. Compose demo (registry, two player
 instances or one with two outputs, mxl-multiviewer and mxl-webrtc-monitor to view
-them) and Kubernetes Deployment that `mxl-poc-platform` can vendor. CI and image
+them) and Kubernetes Deployment that a platform can vendor. CI and image
 tags as the siblings (`ghcr.io/leeo86/mxl-test-player`), label
 `io.dmf.mxl.revision`. Exit codes 0, 75, 78, 143.
 
