@@ -16,7 +16,14 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # A version tag gets an image only after all unit and integration tests of its commit.
+  test:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+
   build-and-push:
+    needs: test
+    if: ${{ !cancelled() && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -62,11 +69,9 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           # main and manual runs: nightly-dev (the one moving tag) and git-<sha7>.
-          # vX.Y.Z tags: X.Y.Z, X.Y and X. Those tags are never moved.
+          # vX.Y.Z tags: only X.Y.Z, which is never moved.
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
             type=raw,value=nightly-dev,enable=${{ !startsWith(github.ref, 'refs/tags/') }}
             type=sha,prefix=git-,format=short,enable=${{ !startsWith(github.ref, 'refs/tags/') }}
           flavor: |
