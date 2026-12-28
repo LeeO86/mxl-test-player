@@ -18,6 +18,7 @@ extern "C" {
 #include <algorithm>
 #include <deque>
 #include <cstring>
+#include <set>
 
 namespace mtp {
 namespace {
@@ -193,6 +194,21 @@ bool v210_to_jpeg(const std::string& path, const std::uint8_t* v210, int w, int 
     return write_jpeg(path, rgb.data(), out_w, out_h, 80);
 }
 
+const std::string& library_formats() {
+    static const std::string list = [] {
+        const std::set<std::string> refused{"hls", "dash", "concat", "imf", "sdp", "rtsp", "sap", "vobsub", "avisynth", "vapoursynth"};
+        std::string s;
+        void* it = nullptr;
+        while (const AVInputFormat* f = av_demuxer_iterate(&it)) {
+            if (refused.count(f->name)) continue;
+            if (!s.empty()) s += ',';
+            s += f->name;
+        }
+        return s;
+    }();
+    return list;
+}
+
 namespace {
 
 struct Opened {
@@ -202,7 +218,11 @@ struct Opened {
         if (fmt) avformat_close_input(&fmt);
     }
     bool open(const std::string& path, std::string& error) {
-        if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) {
+        AVDictionary* options = nullptr;
+        av_dict_set(&options, "format_whitelist", library_formats().c_str(), 0);
+        const int opened = avformat_open_input(&fmt, path.c_str(), nullptr, &options);
+        av_dict_free(&options);
+        if (opened < 0) {
             error = "open failed";
             return false;
         }

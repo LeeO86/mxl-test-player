@@ -930,6 +930,71 @@ TEST_CASE("cached still patterns match a fresh render") {
     CHECK(fnv1a64(buf.data(), buf.size()) != z0);
 }
 
+TEST_CASE("the sync beep signal beeps on the sync frame only") {
+    const auto prog = make_uniform_program(2, AudioSignal::SyncBeep, 1000, -18);
+    std::vector<float> audio(2 * 960, 1.f);
+    render_audio(prog, 960, 960, false, audio.data());
+    CHECK(std::all_of(audio.begin(), audio.end(), [](float v) { return v == 0.f; }));
+    render_audio(prog, 0, 960, true, audio.data());
+    CHECK(goertzel_amplitude(audio.data() + 960, 960, 1000.0, 48000.0) > 0.05);
+}
+
+TEST_CASE("clip audio has no gap at 59.94, over the loop and from field to field") {
+    const Rational rate{60000, 1001};
+    const std::int64_t frames = 100;
+    const auto total = samples_until_grain(frames, rate);
+    // A ramp per loop: every output sample says which clip sample it is.
+    std::vector<float> clip(total);
+    for (std::size_t i = 0; i < clip.size(); ++i) clip[i] = static_cast<float>(i + 1);
+    ClipAudio audio;
+    std::vector<float> out(801);
+    float last = 0;
+    int repeated = 0;
+    int other = 0;
+    for (std::uint64_t n = 0; n < 1000; ++n) {
+        const auto f = n % static_cast<std::uint64_t>(frames);
+        audio.push(&clip, static_cast<std::int64_t>(f), frames, clip.data() + samples_until_grain(f, rate), samples_in_grain(f, rate), 1);
+        const auto count = samples_in_grain(12345 + n, rate);  // the grains start elsewhere in the 800/801 pattern
+        audio.take(count, 1, out.data());
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (last > 0 && out[i] == last) ++repeated;
+            else if (last > 0 && out[i] != last + 1 && !(last == static_cast<float>(total) && out[i] == 1)) ++other;
+            last = out[i];
+        }
+    }
+    CHECK(other == 0);
+    CHECK(repeated <= 11);  // at most one per loop and one at the start
+    // The last frame of a clip that does not loop is held without its sound.
+    audio.push(&clip, 99, frames, clip.data(), 800, 1);
+    audio.take(800, 1, out.data());
+    audio.take(800, 1, out.data());
+    CHECK(out[799] == 0.f);
+}
+
+TEST_CASE("the first frame after a pause has its sound, also when it is the held one") {
+    const std::vector<float> samples(960, 0.5f);
+    std::vector<float> out(960);
+    ClipAudio audio;
+    audio.push(&samples, 7, 100, samples.data(), 960, 1);
+    audio.take(960, 1, out.data());
+    audio.pause();
+    audio.push(&samples, 7, 100, samples.data(), 960, 1);
+    audio.take(960, 1, out.data());
+    CHECK(out[0] == 0.5f);
+    CHECK(out[959] == 0.5f);
+}
+
+TEST_CASE("JSON nested deeper than 64 levels is refused") {
+    auto lists = [](int n) { return std::string(static_cast<std::size_t>(n), '[') + std::string(static_cast<std::size_t>(n), ']'); };
+    CHECK_FALSE(json_too_deep(lists(64)));
+    CHECK(json_too_deep(lists(65)));
+    CHECK(json_too_deep("{\"a\":" + lists(64) + "}"));
+    std::string flat = "[[]";
+    for (int i = 0; i < 1000; ++i) flat += ",[]";
+    CHECK_FALSE(json_too_deep(flat + "]"));  // side by side is no depth
+    CHECK_FALSE(json_too_deep("{\"a\":\"\\\"" + std::string(100, '[') + "\"}"));  // text is no depth
+}
+
 TEST_CASE("av sync flash lines up with beep sample index") {
     const Rational rate{50, 1};
     int flashes = 0;

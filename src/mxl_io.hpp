@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,10 @@ public:
 
     void open(const std::string& domain_dir, const std::string& domain_id, std::uint64_t history_duration_ns);
     void close();
+    // Keeps it while another process writes a flow in it.
     void remove_own_domain();
+    // The domain directory was removed from outside: creates it again with the same id and options.
+    void restore_domain();
     const std::string& domain_dir() const { return domain_; }
     const std::string& domain_id() const { return domain_id_; }
     void* instance() const { return instance_; }
@@ -32,6 +36,8 @@ public:
 private:
     std::string domain_;
     std::string domain_id_;
+    std::uint64_t history_duration_ns_ = 0;
+    std::mutex restore_mu_;  // one output thread at a time
     void* instance_ = nullptr;
 };
 
@@ -45,6 +51,8 @@ public:
     MxlFlow& operator=(const MxlFlow&) = delete;
 
     bool active() const { return writer_ != nullptr; }
+    // False when it is not open, or its files were removed from the domain (a reader finds nothing).
+    bool present() const;
     const std::string& id() const { return id_; }
 
     // Creates or reopens the flow. Replaces any writer already held.
@@ -52,7 +60,8 @@ public:
     void close(MxlSession& session);
 
     bool write_video(std::uint64_t index, const std::uint8_t* data, std::size_t size);
-    bool write_audio(std::uint64_t sample_index, const float* planar, int channels, int count);
+    // Writes the `count` samples from first_sample on.
+    bool write_audio(std::uint64_t first_sample, const float* planar, int channels, int count);
     bool write_data(std::uint64_t index, const std::uint8_t* data, std::size_t size);
 
     // Opens grain `index` to be written in place: returns its payload and size, or nullptr.
@@ -65,6 +74,7 @@ public:
 private:
     struct OpenGrain;
     std::string id_;
+    std::string data_path_;  // <domain>/<id>.mxl-flow/data
     void* writer_ = nullptr;
     int channels_ = 0;
     std::unique_ptr<OpenGrain> open_;

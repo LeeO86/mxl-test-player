@@ -1,5 +1,24 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixes
+
+- **No more audio gaps at 59.94, 29.97 and 1080i29.97.** The player wrote its audio with the index of the first sample; MXL wants the index after the last one. At these rates a video grain carries 800 or 801 (1601 or 1602) samples, so blocks overlapped by one sample and MXL refused them: one block in five was missing (two in five at 29.97p), and `underruns_total` counted up. The other rates had no gaps.
+- **Clips play without clicks at these rates.** A clip frame and the grain it is played in may differ by one audio sample; a streamed clip then had a zero sample there, several times a second. The samples now go on without a gap, also over the loop. A streamed clip could also end with a repeated frame without sound in every loop, because the calculated frame count was one too high; the count now comes from the file.
+- **A clip that does not loop is silent after its end.** Its last frame stays on air, and the sound of that frame was repeated as a buzz, at every rate.
+- **Audio is no longer one video grain early.** The same wrong index put every audio block one grain before its picture, at every format: 20 ms at 50p and 1080i25, 40 ms at 25p. **If a receiver was set up with a fixed audio delay against this player, check that delay again.**
+- **The flash and the beep of the A/V sync pattern are on the same frame.** The flash counted from the moment the pattern was selected, the beep from the grain index, so they were up to half a second apart, different after every take. Both now count from the grain index (TAI). The audio signal `sync_beep` (preset *A/V sync*) beeps once per second; it was a nearly continuous tone.
+- **A flow or the whole output domain that is removed from outside is created again** within about half a second, with the same ids, and logged (`WARN flow <id> was removed from outside: created again`). Before, the player went on writing into the deleted files and no reader found the flow until a restart. A flow that cannot be opened is also tried again.
+- **Security: the web port no longer gives out or writes files outside its folders.** This concerns the path of a request, the name of an upload, and an upload that only refers to other files. Update players whose web port is reachable by others.
+- An upload is refused when it has more bytes than announced (413), when it is not complete (400), or when the library volume is full (507). Before, a cut-off file became a library item.
+- `PATCH /api/v1/outputs/{n}` checks all settings before it takes one over, and refuses `audio_channels` outside 2 to 64. With 0 the audio flow disappeared but was still announced.
+- **A request with very deeply nested JSON no longer ends the player.** More than 64 levels are refused with 400.
+- **A second player with the same settings no longer removes the domain of the running one.** In a rolling update the old and the new player run together for a moment; with `MXL_CLEANUP_ON_EXIT=true` the one that stopped deleted the domain the other one wrote. Now the domain stays while another process writes a flow in it (`WARN domain_cleanup_skipped`).
+- The first frame after a pause has its sound.
+- An upload named like `chunk-0` works, and a name longer than 200 bytes is refused with 400. Both were answered with "is the library volume full?".
+- New test `tests/integration/flows.py` (CI) for these.
+
 ## 1.3.4 (2026-12-02)
 
 ### Fixes

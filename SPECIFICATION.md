@@ -125,7 +125,8 @@ overlays beyond §5.4, scheduling by time of day.
   wrong field order or wrong deinterlacing is immediately visible.
 - **A/V sync pattern**: a white flash (full frame or marker) exactly on the frames
   where the audio carries a beep (§5.2), once per second by default; offset
-  measurable in frames and ms.
+  measurable in frames and ms. Both count from the grain index (TAI), so all outputs
+  of one format flash at the same time, whenever the pattern was selected.
 - Patterns are generated at the output format natively (no scaling) and cached
   per format. A pattern that does not move is rendered by the output's loader thread
   when it is selected (1.3.0), never by the real-time writer; moving patterns are
@@ -214,7 +215,8 @@ video, still, playlist):
   upload; optional import from a server directory (`PLAYER_IMPORT_DIR`, watched).
 - Accepted inputs: anything FFmpeg can demux/decode (MOV, MP4, MXF, TS, MKV,
   ProRes, DNxHD/HR, H.264, HEVC, …), still images (PNG, JPEG, TIFF, WebP; alpha kept,
-  §7.2) and animated images (GIF, APNG; §5.6, §6.2). Each item is typed at upload:
+  §7.2) and animated images (GIF, APNG; §5.6, §6.2). A playlist (HLS, DASH, concat) is
+  not converted. Each item is typed at upload:
   `video`, `still`, or `sprite` (an animated image, also a single-frame GIF). Animated
   WebP needs an FFmpeg that decodes it (FFmpeg 8); the image's FFmpeg does not.
 - Per item metadata: name, tags, original file info (codec, raster, rate, scan,
@@ -401,6 +403,8 @@ is kept (configurable retention) so changing the platform format later is possib
   `options.json` are written when the directory is created and are not rewritten
   on later starts. A different id already in `domain_def.json` is logged
   (`domain_id_mismatch`) and kept, not overwritten; NMOS announces that id.
+- A flow, or the whole domain, that is removed from outside is created again with the same
+  ids within about half a second (checked every 500 ms).
 - There are no receivers. IS-05 applies to senders: a staged PATCH with
   `master_enable` and `activate_immediate` starts or stops that flow.
   `master_enable: false` stops writing. The active enable flags are restored
@@ -527,7 +531,7 @@ Configuration (env > file > default; invalid exits 78):
 Unknown environment variables are ignored. A port that cannot be bound exits 75.
 SIGTERM stops ffmpeg children immediately, releases MXL writers, DELETEs the
 node from the registry, and with `MXL_CLEANUP_ON_EXIT=true` removes only this
-output domain, then exits 143. The work is bounded by `SHUTDOWN_TIMEOUT_S`.
+output domain (not while another process writes a flow in it), then exits 143. The work is bounded by `SHUTDOWN_TIMEOUT_S`.
 Operator state is only under `CONFIG_DIR`. Nothing secret is logged or exported.
 
 Metrics (prefix `mxl_test_player_`): `output_state`, `grains_written_total`,

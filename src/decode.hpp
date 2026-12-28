@@ -31,6 +31,10 @@ struct VisualInfo {
     double total_s = 0;  // sum of the frame durations
 };
 
+// The container formats a library file may have: all that FFmpeg reads, without those that only name
+// other files or addresses (HLS, DASH, concat, …). As the value of FFmpeg's format_whitelist.
+const std::string& library_formats();
+
 // The codec name of the file's video stream ("gif", "png", "h264", …), read with libavformat; empty
 // when it has none. Used when ffprobe gives nothing.
 std::string probe_video_codec(const std::string& path);

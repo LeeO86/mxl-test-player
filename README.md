@@ -52,7 +52,7 @@ Precedence is environment, then the JSON file (`--config`, else `PLAYER_CONFIG`,
 | `MXL_OUTPUT_DOMAIN_DIR` | `<scan>/player-<seed>` | This function's domain. Created if missing |
 | `MXL_OUTPUT_DOMAIN_ID` | UUIDv5(seed, `domain`) | Used when the domain is created; a different existing id is logged and kept |
 | `MXL_HISTORY_DURATION_NS` | `1000000000` | Written into `options.json` only when that file is created |
-| `MXL_CLEANUP_ON_EXIT` | `false` | Remove only this domain on shutdown |
+| `MXL_CLEANUP_ON_EXIT` | `false` | Remove only this domain on shutdown. It stays while another process writes a flow in it (rolling update) |
 | `NMOS_REGISTRY_ADDRESS` | empty | Registration API host. Empty disables registration |
 | `NMOS_REGISTRY_PORT` | `3210` | Registration API port |
 | `NMOS_QUERY_ADDRESS` | registry address | Query API host |

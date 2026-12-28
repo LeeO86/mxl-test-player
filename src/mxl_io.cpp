@@ -14,6 +14,10 @@
 #include <filesystem>
 #include <fstream>
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
 namespace mtp {
 namespace {
 
@@ -35,6 +39,21 @@ std::string safe_group(std::string label) {
         if (c == ':') c = ' ';
     if (label.empty()) label = "Output";
     return label;
+}
+
+// True while a process has a flow of the domain open for writing: MXL writers hold a shared lock on
+// the flow's data file, readers none (mxlGarbageCollectFlows looks at the same lock).
+bool has_active_writer(const std::string& domain_dir) {
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(domain_dir, ec)) {
+        if (entry.path().extension() != ".mxl-flow") continue;
+        const int fd = ::open((entry.path() / "data").c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        const bool active = ::flock(fd, LOCK_EX | LOCK_NB) != 0;
+        ::close(fd);
+        if (active) return true;
+    }
+    return false;
 }
 
 }  // namespace
@@ -85,6 +104,7 @@ MxlSession::~MxlSession() { close(); }
 void MxlSession::open(const std::string& domain_dir, const std::string& domain_id, std::uint64_t history_duration_ns) {
     close();
     domain_ = domain_dir;
+    history_duration_ns_ = history_duration_ns;
     domain_id_ = ensure_output_domain(domain_, domain_id, history_duration_ns);
     instance_ = mxlCreateInstance(domain_.c_str(), nullptr);
     if (!instance_) throw Error("mxlCreateInstance failed for " + domain_);
@@ -103,11 +123,24 @@ void MxlSession::close() {
     }
 }
 
+void MxlSession::restore_domain() {
+    std::lock_guard lock(restore_mu_);
+    if (std::filesystem::exists(std::filesystem::path(domain_) / "domain_def.json")) return;
+    ensure_output_domain(domain_, domain_id_, history_duration_ns_);
+    log_warn("MXL domain " + domain_ + " was removed from outside: created again");
+}
+
 void MxlSession::remove_own_domain() {
     if (domain_.empty()) return;
     const auto name = std::filesystem::path(domain_).filename().string();
     if (name.empty() || name == "mxl" || name == "." || name == "..") {
         log_error("refusing to remove MXL path " + domain_);
+        return;
+    }
+    // Our own writers are closed: this is another player with the same settings, started before this
+    // one ended (a rolling update).
+    if (has_active_writer(domain_)) {
+        log_warn("domain_cleanup_skipped: another process writes a flow in " + domain_);
         return;
     }
     std::error_code ec;
@@ -162,7 +195,14 @@ void MxlFlow::open(MxlSession& session, const std::string& flow_json) {
     const auto st = mxlCreateFlowWriter(static_cast<mxlInstance>(session.instance()), flow_json.c_str(), nullptr, &w, nullptr, &created);
     if (st != MXL_STATUS_OK || !w) throw Error("mxlCreateFlowWriter failed status " + std::to_string(static_cast<int>(st)) + " id " + id_);
     writer_ = w;
+    data_path_ = session.domain_dir() + "/" + id_ + ".mxl-flow/data";
     log_info(std::string(created ? "created" : "opened") + " flow " + id_);
+}
+
+bool MxlFlow::present() const {
+    std::error_code ec;
+    // An error other than "not there" is no reason to open the flow again.
+    return writer_ && (std::filesystem::exists(data_path_, ec) || ec);
 }
 
 void MxlFlow::close(MxlSession& session) {
@@ -188,10 +228,13 @@ bool MxlFlow::write_data(std::uint64_t index, const std::uint8_t* data, std::siz
     return st == MXL_STATUS_OK;
 }
 
-bool MxlFlow::write_audio(std::uint64_t sample_index, const float* planar, int channels, int count) {
+bool MxlFlow::write_audio(std::uint64_t first_sample, const float* planar, int channels, int count) {
     if (!writer_ || !planar || count <= 0 || channels <= 0) return false;
     mxlMutableWrappedMultiBufferSlice slices{};
-    auto st = mxlFlowWriterOpenSamples(static_cast<mxlFlowWriter>(writer_), sample_index, static_cast<std::size_t>(count), &slices);
+    // MXL takes the index after the last sample. With the first one the blocks overlapped whenever
+    // a grain has one sample more than the one before (59.94, 29.97), and MXL refused them.
+    auto st = mxlFlowWriterOpenSamples(static_cast<mxlFlowWriter>(writer_), first_sample + static_cast<std::uint64_t>(count),
+                                       static_cast<std::size_t>(count), &slices);
     if (st != MXL_STATUS_OK) return false;
     const int nch = static_cast<int>(slices.count);
     const auto stride = slices.stride;
