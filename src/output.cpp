@@ -1120,6 +1120,7 @@ void Output::writer_main() {
         std::vector<float> planar(static_cast<std::size_t>(channels) * count, 0.f);
         const bool silence = idle || (transport == "pause" && cfg.pause_audio == PauseAudio::Silence) ||
                              (src.type == "still" && src.audio == "silence");
+        if (transport == "pause") clip_audio.pause();
         if (!silence && (src.type == "pattern" || transport == "pause")) {
             const auto program = program_for(src, channels);
             const bool beep = program.sync_beep && is_sync_frame(abs_frame, fmt.frame_rate) && field <= 0;

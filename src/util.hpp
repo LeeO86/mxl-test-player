@@ -73,6 +73,27 @@ inline std::string trim(std::string_view s) {
     return std::string(s.substr(a, b - a));
 }
 
+// True when JSON text opens more than 64 brackets inside each other. The JSON library reads any
+// depth, but copying or writing such a value needs stack for every level and ends the process.
+inline bool json_too_deep(std::string_view s) {
+    int depth = 0;
+    bool quoted = false;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (quoted) {
+            if (c == '\\') ++i;
+            else if (c == '"') quoted = false;
+        } else if (c == '"') {
+            quoted = true;
+        } else if (c == '[' || c == '{') {
+            if (++depth > 64) return true;
+        } else if (c == ']' || c == '}') {
+            --depth;
+        }
+    }
+    return false;
+}
+
 inline bool starts_with(std::string_view s, std::string_view p) { return s.size() >= p.size() && s.substr(0, p.size()) == p; }
 
 inline int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }

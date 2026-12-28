@@ -416,7 +416,9 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
     }
     auto body_json = [&]() {
         if (req.body.empty()) return json::object();
-        return json::parse(std::string(req.body.begin(), req.body.end()));
+        const std::string body(req.body.begin(), req.body.end());
+        if (json_too_deep(body)) throw Error("more than 64 nested levels");
+        return json::parse(body);
     };
     try {
         if (path == "/api/v1/config/export" && req.method == "GET") {
@@ -685,7 +687,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             u.id = uuid_v5(uuid_namespace_dns(), b.value("name", "upload") + std::to_string(uploads.size())).str();
             // Only the file name: a path in it would write outside the library.
             u.name = fs::path(b.value("name", "upload.bin")).filename().string();
-            if (u.name.empty() || u.name == "." || u.name == "..") {
+            if (u.name.empty() || u.name == "." || u.name == ".." || u.name.size() > 200) {
                 text(json{{"error", "invalid file name"}}, 400);
                 return;
             }
@@ -739,7 +741,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                 return;
             }
             if (rest.size() >= id.size() + 9 && rest.find("/complete") != std::string::npos && req.method == "POST") {
-                auto assembled = fs::path(cfg.library_dir) / "_uploads" / id / it->second.name;
+                auto assembled = fs::path(cfg.library_dir) / "_uploads" / id / ("file-" + it->second.name);
                 {
                     std::ofstream out(assembled, std::ios::binary);
                     for (const auto& ch : it->second.chunks) {

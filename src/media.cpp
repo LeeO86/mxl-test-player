@@ -29,7 +29,7 @@ std::string ext_of(const std::string& path) {
 }
 
 json probe_json(const std::string& path) {
-    auto r = run_process({"ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path});
+    auto r = run_process({"ffprobe", "-v", "error", "-format_whitelist", library_formats(), "-print_format", "json", "-show_format", "-show_streams", path});
     if (r.code != 0) return json::object();
     try {
         return json::parse(r.output);
@@ -763,7 +763,7 @@ bool Library::convert_one(LibraryItem& item, const VideoFormat& format, ConvertJ
         // PLAYER_CONVERT_THREADS for the decoder, the filters and the encoder: an ffmpeg with a
         // thread per host core used the pod's whole CPU limit, and the outputs underran.
         const std::string threads = std::to_string(cfg_.convert_threads);
-        auto pr = run_process({"ffmpeg", "-hide_banner", "-y", "-threads", threads, "-i", original.string(), "-an", "-vf", vf, "-filter_threads",
+        auto pr = run_process({"ffmpeg", "-hide_banner", "-y", "-threads", threads, "-format_whitelist", library_formats(), "-i", original.string(), "-an", "-vf", vf, "-filter_threads",
                                threads, "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le", "-threads", threads, video_only.string()},
                               [&](std::string_view line) {
                                   auto s = std::string(line);
@@ -783,7 +783,7 @@ bool Library::convert_one(LibraryItem& item, const VideoFormat& format, ConvertJ
         std::string af = "aresample=48000";
         if (item.loudness) af = "loudnorm=I=-23:TP=-1.5:LRA=11," + af;
         const auto raw = dir / "audio.f32le";
-        auto ar = run_process({"ffmpeg", "-hide_banner", "-y", "-i", original.string(), "-vn", "-af", af, "-f", "f32le", "-ac",
+        auto ar = run_process({"ffmpeg", "-hide_banner", "-y", "-format_whitelist", library_formats(), "-i", original.string(), "-vn", "-af", af, "-f", "f32le", "-ac",
                                std::to_string(std::max(1, item.original.value("audio_channels", 0) == 0 ? 1 : item.original.value("audio_channels", 1))),
                                raw.string()});
         std::vector<float> src_audio;

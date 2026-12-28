@@ -215,7 +215,8 @@ video, still, playlist):
   upload; optional import from a server directory (`PLAYER_IMPORT_DIR`, watched).
 - Accepted inputs: anything FFmpeg can demux/decode (MOV, MP4, MXF, TS, MKV,
   ProRes, DNxHD/HR, H.264, HEVC, …), still images (PNG, JPEG, TIFF, WebP; alpha kept,
-  §7.2) and animated images (GIF, APNG; §5.6, §6.2). Each item is typed at upload:
+  §7.2) and animated images (GIF, APNG; §5.6, §6.2). A playlist (HLS, DASH, concat) is
+  not converted. Each item is typed at upload:
   `video`, `still`, or `sprite` (an animated image, also a single-frame GIF). Animated
   WebP needs an FFmpeg that decodes it (FFmpeg 8); the image's FFmpeg does not.
 - Per item metadata: name, tags, original file info (codec, raster, rate, scan,
@@ -538,7 +539,7 @@ Configuration (env > file > default; invalid exits 78):
 Unknown environment variables are ignored. A port that cannot be bound exits 75.
 SIGTERM stops ffmpeg children immediately, releases MXL writers, DELETEs the
 node from the registry, and with `MXL_CLEANUP_ON_EXIT=true` removes only this
-output domain, then exits 143. The work is bounded by `SHUTDOWN_TIMEOUT_S`.
+output domain (not while another process writes a flow in it), then exits 143. The work is bounded by `SHUTDOWN_TIMEOUT_S`.
 Operator state is only under `CONFIG_DIR`. Nothing secret is logged or exported.
 
 Metrics (prefix `mxl_test_player_`): `output_state`, `grains_written_total`,

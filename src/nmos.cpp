@@ -353,7 +353,9 @@ void NmosNode::registry_loop(std::string host, int port) {
                                                  std::string("/x-nmos/query/v1.3/") + type + "?device_id=" + m.device_id + "&paging.limit=1000", "");
                     try {
                         if (!http_ok(http_status(q))) throw std::runtime_error("status");
-                        const auto list = nlohmann::json::parse(http_body(q));
+                        const auto body = http_body(q);
+                        if (json_too_deep(body)) throw std::runtime_error("nested too deep");
+                        const auto list = nlohmann::json::parse(body);
                         if (!list.is_array()) throw std::runtime_error("not a list");
                         for (const auto& r : list)
                             if (r.is_object() && r.value("device_id", "") == m.device_id && !r.value("id", "").empty())

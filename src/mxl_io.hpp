@@ -25,6 +25,7 @@ public:
 
     void open(const std::string& domain_dir, const std::string& domain_id, std::uint64_t history_duration_ns);
     void close();
+    // Keeps it while another process writes a flow in it.
     void remove_own_domain();
     // The domain has the player's own id: only then it is cleaned up at start and removed at stop.
     bool own_domain() const { return domain_id_ == wanted_id_; }
