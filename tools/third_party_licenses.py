@@ -84,7 +84,7 @@ def main():
 
 Written by `tools/third_party_licenses.py`; do not edit by hand.
 
-The sources of mxl-test-player are MIT (`LICENSE`). The container image also ships the parts below under their own licences. FFmpeg in Ubuntu is built with **GPL** parts (x264, x265 and others) and the player is linked with its libraries, so the player binary in the image is distributed under the GPL together with them. The sources of the Ubuntu packages are at https://launchpad.net/ubuntu.
+The sources of mxl-test-player are MIT (`LICENSE`). The container image also ships the parts below under their own licences. FFmpeg in Ubuntu is built with **GPL** parts (x264, x265 and others) and has the licence GPL-2.0-or-later. The player in the image is linked with its libraries and with MXL (Apache-2.0, which goes together with version 3 of the GPL, not with version 2). So **the player binary in the image, as a whole, is distributed under the GPL, version 3**. This does not change the licence of the player's own sources. The sources of the Ubuntu packages are at https://launchpad.net/ubuntu.
 
 In the image, `{DOC}/` has this file, the licence texts of the parts built into the player (`licenses/`) and the exact package versions of that image (`packages.txt`). The texts of the Ubuntu packages are in `/usr/share/doc/<package>/copyright` and `/usr/share/common-licenses/`.
 

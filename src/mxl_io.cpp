@@ -16,6 +16,7 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 namespace mtp {
@@ -76,7 +77,7 @@ std::string ensure_output_domain(const std::string& domain_dir, const std::strin
         }
         id = existing.value("id", "");
         if (id.empty()) throw ConfigError("domain_def.json in " + domain_dir + " has no id");
-        if (id != domain_id) {
+        if (!same_uuid(id, domain_id)) {
             if (id_required)
                 throw ConfigError("MXL_OUTPUT_DOMAIN_ID is " + domain_id + ", but domain_def.json in " + domain_dir + " has id " + id +
                                   ": this domain belongs to someone else, nothing was written");
@@ -146,7 +147,7 @@ void MxlSession::remove_own_domain() {
     if (!std::filesystem::exists(domain_, ec)) return;
     // Read again now: the directory may belong to someone else since the start.
     const auto id = nlohmann::json::parse(std::ifstream(std::filesystem::path(domain_) / "domain_def.json"), nullptr, false);
-    if (!id.is_object() || id.value("id", nlohmann::json()) != wanted_id_) {
+    if (!id.is_object() || !id.contains("id") || !id.at("id").is_string() || !same_uuid(id.at("id").get<std::string>(), wanted_id_)) {
         log_warn("MXL domain " + domain_ + " does not have the player's own id: not removed");
         return;
     }
@@ -199,6 +200,22 @@ bool MxlFlow::commit_grain() {
     return mxlFlowWriterCommitGrain(static_cast<mxlFlowWriter>(writer_), &open_->info) == MXL_STATUS_OK;
 }
 
+// The first touch of the memory of a new flow is slow: the kernel clears every page then. One 2160p
+// grain has 22 MB, too much to add to the time of a grain, so it happens here, before the writer
+// gets the flow. A kernel without this call (before 5.14) refuses it; then the first grains pay.
+static void touch_grains(mxlFlowWriter writer, std::uint32_t count) {
+    const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+    for (std::uint32_t i = 0; i < count; ++i) {
+        mxlGrainInfo info{};
+        std::uint8_t* payload = nullptr;
+        if (mxlFlowWriterOpenGrain(writer, i, &info, &payload) != MXL_STATUS_OK) return;
+        const auto start = reinterpret_cast<std::uintptr_t>(payload) / page * page;
+        const auto end = reinterpret_cast<std::uintptr_t>(payload) + info.grainSize;
+        madvise(reinterpret_cast<void*>(start), end - start, MADV_POPULATE_WRITE);
+        mxlFlowWriterCancelGrain(writer);
+    }
+}
+
 void MxlFlow::open(MxlSession& session, const std::string& flow_json, std::uint32_t max_commit) {
     if (writer_) close(session);
     // Pull the id out of the JSON without a full parser: "id": "uuid"
@@ -209,10 +226,12 @@ void MxlFlow::open(MxlSession& session, const std::string& flow_json, std::uint3
     id_ = flow_json.substr(q1 + 1, q2 - q1 - 1);
     mxlFlowWriter w = nullptr;
     bool created = false;
+    mxlFlowConfigInfo config{};
     const auto options = "{\"maxCommitBatchSizeHint\":" + std::to_string(max_commit) + "}";
     const auto st = mxlCreateFlowWriter(static_cast<mxlInstance>(session.instance()), flow_json.c_str(),
-                                       max_commit > 0 ? options.c_str() : nullptr, &w, nullptr, &created);
+                                       max_commit > 0 ? options.c_str() : nullptr, &w, &config, &created);
     if (st != MXL_STATUS_OK || !w) throw Error("mxlCreateFlowWriter failed status " + std::to_string(static_cast<int>(st)) + " id " + id_);
+    if (created && config.common.format == MXL_DATA_FORMAT_VIDEO) touch_grains(w, config.discrete.grainCount);
     writer_ = w;
     data_path_ = session.domain_dir() + "/" + id_ + ".mxl-flow/data";
     log_info(std::string(created ? "created" : "opened") + " flow " + id_);

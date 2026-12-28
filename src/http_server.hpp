@@ -19,6 +19,7 @@ struct HttpRequest {
     std::string query;
     std::map<std::string, std::string> headers;
     std::vector<std::uint8_t> body;
+    std::string client;  // address:port of the peer
 };
 
 struct HttpResponse {

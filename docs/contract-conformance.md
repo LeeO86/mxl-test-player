@@ -109,7 +109,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-5, STA-12, EXP-3, RES-5, R
 
 | Requirement | Status | Evidence or reason |
 | --- | --- | --- |
-| HLT-1 | met | 503 when the writer thread of an output has not moved for 10 s, never because of an outside system: `senders.py` |
+| HLT-1 | met | 503 when the writer thread of an output has not moved for 10 s, never because of the registry, a client or the library volume: `senders.py` (a library file that hangs for 11 s, and a writer that really hangs) |
 | HLT-2 | met | `contract.py`, `lifecycle.py` |
 | HLT-3 | met | No inputs |
 | HLT-4 | met | `tests/integration/slow_ui.py`; unit test and lab with 1200 idle connections and 1024 file descriptors. The web and the NMOS port each have their own limit of 128 |
@@ -277,12 +277,12 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-5, STA-12, EXP-3, RES-5, R
 
 | Requirement | Status | Evidence or reason |
 | --- | --- | --- |
-| REL-1 | met | `container.yaml` refuses to replace a published version; only the full version is published |
+| REL-1 | met | `container.yaml` refuses to replace a published version, on every run for a tag, and stops when the registry gives no clear answer; only the full version is published |
 | REL-2 | met | The body of `/readyz` changed from text to JSON; the codes are the same |
 | REL-3 | met | `container.yaml`; `.version` comes from the metadata action |
 | REL-4 | met | `container.yaml` runs `ci.yml` (unit and integration tests) for a tag before the image. Not yet run on a real tag |
 | REL-5 | met | `lifecycle.py`; the ids after a restart by unit test (same seed) and lab |
-| REL-6 | met | README, CHANGELOG, LICENSE, `assets/fonts/LICENSE`, `THIRD_PARTY_LICENSES.md`, `deploy/` |
+| REL-6 | met | README, CHANGELOG, LICENSE, `assets/fonts/LICENSE`, `THIRD_PARTY_LICENSES.md`, `deploy/`. The label `org.opencontainers.image.licenses` names the GPL parts of the image |
 | REL-7 | met | Searched in this round; old CHANGELOG entries name the CPU of the test host |
 | REL-8 | gap | The notes come from the CHANGELOG; the list for the platform is not a fixed part of it |
 | REL-9 | gap | A matter of the release process, not of this repository |

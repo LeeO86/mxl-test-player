@@ -2,6 +2,8 @@
 
 #include "util.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 
 namespace mtp {
@@ -113,5 +115,10 @@ Uuid uuid_v5(const Uuid& ns, std::string_view name) {
 Uuid uuid_namespace_dns() { return Uuid::parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8"); }
 
 Uuid uuid_from_seed(std::string_view seed) { return uuid_v5(uuid_namespace_dns(), std::string("mxl-test-player/") + std::string(seed)); }
+
+bool same_uuid(std::string_view a, std::string_view b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                      [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+}
 
 }  // namespace mtp

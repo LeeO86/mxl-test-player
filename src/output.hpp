@@ -50,12 +50,13 @@ public:
     void command(const std::string& action);
     void set_source(const SourceDesc& src);
     void set_burnin(const BurnInConfig& b);
-    void patch(const nlohmann::json& body);
+    void patch(const nlohmann::json& body, const std::string& client = "saved state");
     void seek(std::int64_t frame);
     // The output shows the library item: its source or an entry of its playlist (not while it is
     // stopped), or a moving box, which a stopped output shows too.
     bool on_air(const std::string& item_id) const;
-    void set_master(const std::string& sender_id, bool enabled);
+    // `client`: who asked, for the log.
+    void set_master(const std::string& sender_id, bool enabled, const std::string& client);
     // Seconds since the writer thread last went round its loop; 0 before it runs.
     double writer_stalled_s() const;
     // The library changed (a conversion finished): media that was not ready is loaded again.
@@ -205,6 +206,7 @@ private:
     // While `running` is valid the flow belongs to that task: the writer does not touch it.
     struct FlowTask {
         std::future<void> running;
+        bool on = false;    // what it was started for
         std::string error;  // the last one logged
     };
     FlowTask video_task_, audio_task_, data_task_, key_task_;
@@ -217,7 +219,11 @@ private:
         std::vector<std::vector<std::uint8_t>> frames;
         std::vector<double> durations;
     };
-    Sprite sprites_[2];
+    // The moving boxes' sprites. The loader thread reads them: a library volume that hangs must
+    // not hold up the writer.
+    std::atomic<std::shared_ptr<const Sprite>> sprites_[2];
+    void load_sprite(int box, const std::string& id);
+    void switch_master(std::atomic<bool>& master, bool enabled, const char* sender, const std::string& client);
 
     // The writer publishes a rendered frame every few grains; thumbnail() encodes
     // the JPEG from it when asked, so the writer thread never encodes.

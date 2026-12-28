@@ -59,7 +59,7 @@ ENV PLAYER_WEB_ROOT=/usr/local/share/mxl-test-player/web \
 LABEL io.dmf.mxl.revision="${MXL_REF}"
 LABEL org.opencontainers.image.title="mxl-test-player"
 LABEL org.opencontainers.image.description="MXL test and demo source"
-LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.licenses="MIT AND Apache-2.0 AND GPL-2.0-or-later"
 USER 1000:1000
 EXPOSE 8130/tcp 3282/tcp
 ENTRYPOINT ["/usr/local/bin/mxl-test-player"]

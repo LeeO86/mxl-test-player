@@ -140,7 +140,7 @@ struct App::Impl {
     json outputs_state() const;
     void save_state();
     void load_state();
-    void apply_state(const json& j);
+    void apply_state(const json& j, const std::string& client);
     std::string not_ready_reason() const;
     std::string stalled_thread() const;
     void refresh_nmos();
@@ -219,10 +219,10 @@ void App::Impl::load_state() {
         log_error("state: " + cfg.state_path + " cannot be read (" + ex.what() + "): start without it" + (ec ? "" : ", kept as " + aside));
         return;
     }
-    apply_state(j);
+    apply_state(j, "saved state");
 }
 
-void App::Impl::apply_state(const json& state) {
+void App::Impl::apply_state(const json& state, const std::string& client) {
     json j = state;
     if (j.contains("presets") && j["presets"].is_array()) presets = j["presets"].get<std::vector<json>>();
     if (j.contains("playlists") && j["playlists"].is_array()) playlists = j["playlists"].get<std::vector<json>>();
@@ -243,10 +243,10 @@ void App::Impl::apply_state(const json& state) {
         if (o.contains("source")) outputs[i]->set_source(source_from_json(o["source"]));
         if (o.contains("transport")) outputs[i]->command(o["transport"].get<std::string>() == "pause" ? "pause" : o["transport"].get<std::string>() == "stop" ? "stop" : "play");
         const auto ids = outputs[i]->ids();
-        if (o.contains("master_video")) outputs[i]->set_master(ids.video_sender.str(), o.at("master_video").get<bool>());
-        if (o.contains("master_audio")) outputs[i]->set_master(ids.audio_sender.str(), o.at("master_audio").get<bool>());
-        if (o.contains("master_data")) outputs[i]->set_master(ids.data_sender.str(), o.at("master_data").get<bool>());
-        if (o.contains("master_key")) outputs[i]->set_master(ids.key_sender.str(), o.at("master_key").get<bool>());
+        if (o.contains("master_video")) outputs[i]->set_master(ids.video_sender.str(), o.at("master_video").get<bool>(), client);
+        if (o.contains("master_audio")) outputs[i]->set_master(ids.audio_sender.str(), o.at("master_audio").get<bool>(), client);
+        if (o.contains("master_data")) outputs[i]->set_master(ids.data_sender.str(), o.at("master_data").get<bool>(), client);
+        if (o.contains("master_key")) outputs[i]->set_master(ids.key_sender.str(), o.at("master_key").get<bool>(), client);
         ++i;
     }
 }
@@ -354,7 +354,7 @@ std::string App::Impl::not_ready_reason() const {
 }
 
 // The writer of an output goes round for every grain, whatever the output plays: when it stands
-// still for 10 s only a restart helps. It never waits for the registry, the library or a client.
+// still for 10 s only a restart helps. It never waits for the registry, the library volume or a client.
 std::string App::Impl::stalled_thread() const {
     for (const auto& o : outputs)
         if (const double s = o->writer_stalled_s(); s >= 10)
@@ -492,7 +492,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                 for (const auto& e : state.value(key, json::array()))
                     if (has_bad_id(e)) throw Error("an id in " + std::string(key) + " is not text");
             if (!state.contains("outputs") && !state.contains("presets") && !state.contains("playlists")) throw Error("no outputs, presets or playlists in it");
-            apply_state(state);
+            apply_state(state, req.client + " (import)");
             refresh_nmos();
             save_state();
             text(json{{"ok", true}});
@@ -543,7 +543,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                 return;
             }
             if (leaf.empty() && (req.method == "PATCH" || req.method == "PUT")) {
-                o->patch(body_json());
+                o->patch(body_json(), req.client + " (web API)");
                 refresh_nmos();
                 save_state();
                 text(o->status());
@@ -945,8 +945,8 @@ App::App(Config cfg) : impl_(new Impl(std::move(cfg))) {
         for (auto& o : impl_->outputs) o->library_changed();
     };
     impl_->library.start();
-    impl_->nmos.on_master = [this](const std::string& id, bool en) {
-        for (auto& o : impl_->outputs) o->set_master(id, en);
+    impl_->nmos.on_master = [this](const std::string& id, bool en, const std::string& client) {
+        for (auto& o : impl_->outputs) o->set_master(id, en, client + " (IS-05)");
         impl_->refresh_nmos();
         impl_->save_state();  // the enable flags come back after a restart
     };

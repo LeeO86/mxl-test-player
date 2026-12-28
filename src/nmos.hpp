@@ -80,7 +80,7 @@ public:
     bool registry_configured() const;
     void handle(const HttpRequest& req, HttpResponse& res);
     bool master_enabled(const std::string& sender_id) const;
-    std::function<void(const std::string& sender_id, bool enabled)> on_master;
+    std::function<void(const std::string& sender_id, bool enabled, const std::string& client)> on_master;
 
 private:
     void registry_loop(std::string host, int port);

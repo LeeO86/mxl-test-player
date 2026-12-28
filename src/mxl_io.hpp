@@ -30,7 +30,7 @@ public:
     // Keeps it while another process writes a flow in it.
     void remove_own_domain();
     // The domain has the player's own id: only then it is cleaned up at start and removed at stop.
-    bool own_domain() const { return domain_id_ == wanted_id_; }
+    bool own_domain() const { return same_uuid(domain_id_, wanted_id_); }
     // The domain directory was removed from outside: creates it again with the same id and options.
     void restore_domain();
     const std::string& domain_dir() const { return domain_; }

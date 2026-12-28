@@ -404,7 +404,7 @@ is kept (configurable retention) so changing the platform format later is possib
 - Senders write into the player's own domain only. `domain_def.json` and
   `options.json` are written when the directory is created and are not rewritten
   on later starts. When `MXL_OUTPUT_DOMAIN_ID` is set and `domain_def.json` already has another
-  id, the start ends with 78 and nothing is written there. Without that setting the other id is logged
+  id (compared without case), the start ends with 78 and nothing is written there. Without that setting the other id is logged
   (`domain_id_mismatch`) and kept, not overwritten; NMOS announces that id. The player then
   writes its flows there, but runs no MXL clean-up at start and does not remove the directory
   at stop, nor when another domain is inside it.
@@ -476,7 +476,8 @@ is kept (configurable retention) so changing the platform format later is possib
   `POST /api/v1/config/import` restores that operator state. It does not change
   ports, the registry, or the seed.
 - `/livez` is 200 while the process works, and 503 when the writer thread of an output has not moved for
-  10 s (body and log name it). `/readyz` is 200 when the
+  10 s (body and log name it). The writer never reads the library volume, so a volume that hangs does
+  not cause it. `/readyz` is 200 when the
   process is serving, the flow of every sender that is on is in the domain and, if `NMOS_REGISTRY_ADDRESS` is
   set, the Registration API has accepted this node at least once since the start. Otherwise it is
   503 with a `reason`. A registry that is lost later does not change the code; the body has

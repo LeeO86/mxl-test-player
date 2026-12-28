@@ -443,6 +443,30 @@ Output::Media Output::load_animation(const LibraryItem& item, const fs::path& di
     return media;
 }
 
+void Output::load_sprite(int box, const std::string& id) {
+    auto sprite = std::make_shared<Sprite>();
+    sprite->id = id;
+    try {
+        const auto dir = fs::path(library_.item_dir(id));
+        std::ifstream in(dir / "sprite.json");
+        nlohmann::json meta;
+        in >> meta;
+        sprite->w = meta.value("w", 0);
+        sprite->h = meta.value("h", 0);
+        for (const auto& fr : meta.value("frames", nlohmann::json::array())) {
+            std::ifstream f(dir / "sprite" / fr.value("file", ""), std::ios::binary);
+            std::vector<std::uint8_t> px(std::istreambuf_iterator<char>(f), {});
+            // A frame of another size (a file cut short) is skipped, not read past.
+            if (px.size() != static_cast<std::size_t>(sprite->w) * sprite->h * 4) continue;
+            sprite->frames.push_back(std::move(px));
+            sprite->durations.push_back(fr.value("duration", 0.1));
+        }
+    } catch (...) {
+        sprite->frames.clear();
+    }
+    sprites_[box].store(std::move(sprite));
+}
+
 void Output::loader_main() {
     int seen = -1;
     std::vector<std::shared_ptr<const Media>> graveyard;  // freed here once nobody else holds them
@@ -451,11 +475,18 @@ void Output::loader_main() {
         SourceDesc src;
         VideoFormat fmt;
         int ticket = 0;
+        std::string boxes[2];
         {
             std::lock_guard lock(mu_);
+            for (std::size_t i = 0; i < std::min<std::size_t>(2, cfg_.burnin.boxes.size()); ++i)
+                if (const auto& box = cfg_.burnin.boxes[i]; box.enabled && box.content != "builtin") boxes[i] = box.content;
             src = load_override_ ? load_src_ : source_;
             fmt = fmt_;
             ticket = media_gen_;
+        }
+        for (int i = 0; i < 2; ++i) {
+            const auto have = sprites_[i].load();
+            if (!boxes[i].empty() && (!have || have->id != boxes[i])) load_sprite(i, boxes[i]);
         }
         if (ticket == seen) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -512,6 +543,7 @@ bool Output::update_flows(const OutputConfig& cfg, const VideoFormat& fmt, const
     bool busy = false;
     for (const auto& [flow, task, def, wanted] : {Entry{video_, video_task_, &FlowDefs::video, on.video}, Entry{audio_, audio_task_, &FlowDefs::audio, on.audio},
                                                   Entry{data_, data_task_, &FlowDefs::data, on.data}, Entry{key_, key_task_, &FlowDefs::key, on.key}}) {
+        bool again = false;
         if (task.running.valid()) {
             if (task.running.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
                 busy = true;
@@ -519,8 +551,9 @@ bool Output::update_flows(const OutputConfig& cfg, const VideoFormat& fmt, const
             }
             task.running.get();
             changed = true;
+            again = task.on != wanted;  // switched back meanwhile
         }
-        if (wanted ? !look || flow.present() : !flow.active()) continue;
+        if (wanted ? (!look && !again) || flow.present() : !flow.active()) continue;
         changed = true;
         const auto ids = derive_output_ids(node_, index_, fmt, cfg.audio_channels, cfg.key_mode == KeyMode::V210a);
         // One audio block per grain: 960 samples at 50 per second, 800 or 801 at 59.94.
@@ -532,6 +565,7 @@ bool Output::update_flows(const OutputConfig& cfg, const VideoFormat& fmt, const
         if (wait) {
             apply();
         } else {
+            task.on = wanted;
             task.running = std::async(std::launch::async, std::move(apply));
             busy = true;
         }
@@ -848,12 +882,7 @@ void Output::writer_main() {
                     load_src_ = src;
                     load_src_.item_id = entry.item_id;
                     load_src_.type = "video";
-                    try {
-                        const auto item = library_.get(entry.item_id);
-                        if (item.type == ItemType::Still) load_src_.type = "still";
-                        load_src_.alpha_item = item.type != ItemType::Video;
-                    } catch (...) {
-                    }
+                    load_src_.alpha_item = entry.alpha;
                     load_override_ = true;
                     media_gen_++;
                 }
@@ -1075,38 +1104,19 @@ void Output::writer_main() {
         of.keyed_still = keyed_still;
         of.premultiplied = premultiplied;
         of.grain_index = idx;
+        std::shared_ptr<const Sprite> sprites[2];  // held until the overlay is drawn
         for (int i = 0; i < std::min(2, static_cast<int>(cfg.burnin.boxes.size())); ++i) {
             const auto& box = cfg.burnin.boxes[static_cast<std::size_t>(i)];
             if (!box.enabled || box.content == "builtin" || box.content.empty()) continue;
-            if (sprites_[i].id != box.content) {
-                sprites_[i] = {};
-                sprites_[i].id = box.content;
-                try {
-                    const auto dir = fs::path(library_.item_dir(box.content));
-                    std::ifstream in(dir / "sprite.json");
-                    nlohmann::json meta;
-                    in >> meta;
-                    sprites_[i].w = meta.value("w", 0);
-                    sprites_[i].h = meta.value("h", 0);
-                    for (const auto& fr : meta.value("frames", nlohmann::json::array())) {
-                        std::ifstream f(dir / "sprite" / fr.value("file", ""), std::ios::binary);
-                        std::vector<std::uint8_t> px(std::istreambuf_iterator<char>(f), {});
-                        // A frame of another size (a file cut short) is skipped, not read past.
-                        if (px.size() != static_cast<std::size_t>(sprites_[i].w) * sprites_[i].h * 4) continue;
-                        sprites_[i].frames.push_back(std::move(px));
-                        sprites_[i].durations.push_back(fr.value("duration", 0.1));
-                    }
-                } catch (...) {
-                    sprites_[i].frames.clear();
-                }
-            }
-            if (!sprites_[i].frames.empty()) {
+            sprites[i] = sprites_[i].load();
+            const auto& sprite = sprites[i];
+            if (sprite && sprite->id == box.content && !sprite->frames.empty()) {
                 double total = 0;
                 const double t = static_cast<double>(index_to_timestamp_ns(idx, gr)) / 1e9;
-                const int fi = sprite_frame_at_time(t, sprites_[i].durations.data(), static_cast<int>(sprites_[i].durations.size()), total);
-                of.sprites[i].rgba = sprites_[i].frames[static_cast<std::size_t>(fi)].data();
-                of.sprites[i].w = sprites_[i].w;
-                of.sprites[i].h = sprites_[i].h;
+                const int fi = sprite_frame_at_time(t, sprite->durations.data(), static_cast<int>(sprite->durations.size()), total);
+                of.sprites[i].rgba = sprite->frames[static_cast<std::size_t>(fi)].data();
+                of.sprites[i].w = sprite->w;
+                of.sprites[i].h = sprite->h;
             }
         }
         // Every burn-in also goes into the alpha (v210a) or the key (fill_key), with its opacity.
@@ -1333,17 +1343,22 @@ void Output::library_changed() {
 
 void Output::set_source(const SourceDesc& src) {
     std::function<void()> cb;
-    bool alpha_item = false;
-    if ((src.type == "video" || src.type == "still") && !src.item_id.empty()) {
+    // Looked up here, not in the writer: the library may be busy.
+    const auto has_alpha = [this](const std::string& id) {
         try {
-            alpha_item = library_.get(src.item_id).type != ItemType::Video;
+            return library_.get(id).type != ItemType::Video;
         } catch (...) {
+            return false;
         }
-    }
+    };
+    const bool alpha_item = (src.type == "video" || src.type == "still") && !src.item_id.empty() && has_alpha(src.item_id);
+    auto entries = src.entries;
+    for (auto& e : entries) e.alpha = has_alpha(e.item_id);
     {
         std::lock_guard lock(mu_);
         source_ = src;
         source_.alpha_item = alpha_item;
+        source_.entries = std::move(entries);
         if (src.pattern == "av_sync") source_.sync_beep = true;
         origin_valid_ = false;
         origin_media_ = 0;
@@ -1368,7 +1383,7 @@ void Output::set_burnin(const BurnInConfig& b) {
     if (cb) cb();
 }
 
-void Output::patch(const nlohmann::json& body) {
+void Output::patch(const nlohmann::json& body, const std::string& client) {
     std::function<void()> cb;
     {
     std::lock_guard lock(mu_);
@@ -1414,10 +1429,10 @@ void Output::patch(const nlohmann::json& body) {
     fmt_ = next_fmt;
     loop_ = next.loop;
     // IS-05 master_enable of this output's senders, as PATCH .../staged on NMOS_PORT sets it.
-    if (body.contains("master_video")) master_v_ = body.at("master_video").get<bool>();
-    if (body.contains("master_audio")) master_a_ = body.at("master_audio").get<bool>();
-    if (body.contains("master_data")) master_d_ = body.at("master_data").get<bool>();
-    if (body.contains("master_key")) master_k_ = body.at("master_key").get<bool>();
+    if (body.contains("master_video")) switch_master(master_v_, body.at("master_video").get<bool>(), "video", client);
+    if (body.contains("master_audio")) switch_master(master_a_, body.at("master_audio").get<bool>(), "audio", client);
+    if (body.contains("master_data")) switch_master(master_d_, body.at("master_data").get<bool>(), "data", client);
+    if (body.contains("master_key")) switch_master(master_k_, body.at("master_key").get<bool>(), "key", client);
     if (reopen) {
         ids_ = derive_output_ids(node_, index_, fmt_, cfg_.audio_channels, cfg_.key_mode == KeyMode::V210a);
         config_gen_++;
@@ -1450,16 +1465,21 @@ bool Output::on_air(const std::string& item_id) const {
     return (source_.type == "video" || source_.type == "still") && source_.item_id == item_id;
 }
 
-void Output::set_master(const std::string& sender_id, bool enabled) {
+void Output::switch_master(std::atomic<bool>& master, bool enabled, const char* sender, const std::string& client) {
+    if (master.exchange(enabled) != enabled)
+        log_info(std::string(enabled ? "sender_enabled" : "sender_disabled") + ": output " + std::to_string(index_ + 1) + " " + sender + ", by " + client);
+}
+
+void Output::set_master(const std::string& sender_id, bool enabled, const std::string& client) {
     OutputIds id;
     {
         std::lock_guard lock(mu_);
         id = ids_;
     }
-    if (sender_id == id.video_sender.str()) master_v_ = enabled;
-    else if (sender_id == id.audio_sender.str()) master_a_ = enabled;
-    else if (sender_id == id.data_sender.str()) master_d_ = enabled;
-    else if (sender_id == id.key_sender.str()) master_k_ = enabled;
+    if (sender_id == id.video_sender.str()) switch_master(master_v_, enabled, "video", client);
+    else if (sender_id == id.audio_sender.str()) switch_master(master_a_, enabled, "audio", client);
+    else if (sender_id == id.data_sender.str()) switch_master(master_d_, enabled, "data", client);
+    else if (sender_id == id.key_sender.str()) switch_master(master_k_, enabled, "key", client);
 }
 
 std::vector<std::uint8_t> Output::thumbnail() const {
