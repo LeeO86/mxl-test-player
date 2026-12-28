@@ -58,7 +58,8 @@ bool has_active_writer(const std::string& domain_dir) {
 
 }  // namespace
 
-std::string ensure_output_domain(const std::string& domain_dir, const std::string& domain_id, std::uint64_t history_duration_ns) {
+std::string ensure_output_domain(const std::string& domain_dir, const std::string& domain_id, std::uint64_t history_duration_ns,
+                                 bool id_required) {
     namespace fs = std::filesystem;
     std::error_code ec;
     fs::create_directories(domain_dir, ec);
@@ -76,6 +77,9 @@ std::string ensure_output_domain(const std::string& domain_dir, const std::strin
         id = existing.value("id", "");
         if (id.empty()) throw ConfigError("domain_def.json in " + domain_dir + " has no id");
         if (id != domain_id) {
+            if (id_required)
+                throw ConfigError("MXL_OUTPUT_DOMAIN_ID is " + domain_id + ", but domain_def.json in " + domain_dir + " has id " + id +
+                                  ": this domain belongs to someone else, nothing was written");
             log_error("domain_id_mismatch: domain_def.json in " + domain_dir + " has id " + id + ", not " + domain_id +
                       "; keeping the existing id");
         }
@@ -101,12 +105,12 @@ std::string ensure_output_domain(const std::string& domain_dir, const std::strin
 
 MxlSession::~MxlSession() { close(); }
 
-void MxlSession::open(const std::string& domain_dir, const std::string& domain_id, std::uint64_t history_duration_ns) {
+void MxlSession::open(const std::string& domain_dir, const std::string& domain_id, std::uint64_t history_duration_ns, bool id_required) {
     close();
     domain_ = domain_dir;
     history_duration_ns_ = history_duration_ns;
     wanted_id_ = domain_id;
-    domain_id_ = ensure_output_domain(domain_, domain_id, history_duration_ns);
+    domain_id_ = ensure_output_domain(domain_, domain_id, history_duration_ns, id_required);
     instance_ = mxlCreateInstance(domain_.c_str(), nullptr);
     if (!instance_) throw Error("mxlCreateInstance failed for " + domain_);
     if (own_domain()) mxlGarbageCollectFlows(static_cast<mxlInstance>(instance_));

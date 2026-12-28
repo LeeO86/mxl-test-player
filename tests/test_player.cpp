@@ -1522,7 +1522,46 @@ TEST_CASE("output domain is created once and not overwritten") {
     CHECK(ensure_output_domain(dir.string(), "22222222-2222-5222-8222-222222222222", 1000000000ull) ==
           "11111111-1111-5111-8111-111111111111");
     CHECK(std::filesystem::last_write_time(def) == first);
+    // With a configured id the domain belongs to someone else: an error, and nothing is written.
+    std::filesystem::remove(opt);
+    CHECK_THROWS_AS(ensure_output_domain(dir.string(), "22222222-2222-5222-8222-222222222222", 1000000000ull, true), ConfigError);
+    CHECK_FALSE(std::filesystem::exists(opt));
+    CHECK(std::filesystem::last_write_time(def) == first);
+    CHECK(ensure_output_domain(dir.string(), "11111111-1111-5111-8111-111111111111", 1000000000ull, true) ==
+          "11111111-1111-5111-8111-111111111111");
     std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("yes/no settings take the usual words in any case, and nothing else") {
+    const auto load = [](const std::string& cleanup) {
+        const auto value = "MXL_CLEANUP_ON_EXIT=" + cleanup;
+        const char* env[] = {"NMOS_SEED=unit", "NMOS_HOST_ADDRESS=10.1.2.3", value.c_str(), nullptr};
+        return load_config("/nonexistent/player.json", env).mxl_cleanup_on_exit;
+    };
+    for (const char* yes : {"true", "True", "TRUE", "1", "yes", "Yes", "on", "ON"}) CHECK(load(yes));
+    for (const char* no : {"false", "False", "0", "no", "NO", "off", "Off", ""}) CHECK_FALSE(load(no));
+    for (const char* wrong : {"maybe", "2", "tru", "enabled", " true"}) {
+        try {
+            load(wrong);
+            FAIL("taken: " << wrong);
+        } catch (const ConfigError& ex) {
+            CHECK(std::string(ex.what()).find("MXL_CLEANUP_ON_EXIT") != std::string::npos);
+        }
+    }
+    const auto path = std::filesystem::temp_directory_path() / "mtp-unit-bool.json";
+    std::ofstream(path) << R"({"mxl_cleanup_on_exit": "true"})";
+    const char* env[] = {"NMOS_SEED=unit", "NMOS_HOST_ADDRESS=10.1.2.3", nullptr};
+    CHECK_THROWS_AS(load_config(path.string(), env), ConfigError);
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("STATE_DIR is a second name of CONFIG_DIR") {
+    const char* one[] = {"NMOS_SEED=unit", "NMOS_HOST_ADDRESS=10.1.2.3", "STATE_DIR=/tmp/state", nullptr};
+    CHECK(load_config("", one).state_path == "/tmp/state/state.json");
+    const char* same[] = {"NMOS_SEED=unit", "NMOS_HOST_ADDRESS=10.1.2.3", "STATE_DIR=/tmp/state", "CONFIG_DIR=/tmp/state", nullptr};
+    CHECK(load_config("", same).config_dir == "/tmp/state");
+    const char* differ[] = {"NMOS_SEED=unit", "NMOS_HOST_ADDRESS=10.1.2.3", "STATE_DIR=/tmp/state", "CONFIG_DIR=/tmp/other", nullptr};
+    CHECK_THROWS_AS(load_config("", differ), ConfigError);
 }
 
 TEST_CASE("stop_children does not wait out a long job") {
