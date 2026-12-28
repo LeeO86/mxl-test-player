@@ -473,7 +473,8 @@ is kept (configurable retention) so changing the platform format later is possib
   newest grain; `/api/v1/nmos` with label, device id, address and registration state.
 - `GET /api/v1/config/export` returns version 1 JSON: informational deployment
   fields plus operator state (outputs, presets, playlists). There are no secrets.
-  `POST /api/v1/config/import` restores that operator state. It does not change
+  `POST /api/v1/config/import` restores that operator state; one with a wrong type or an unknown word
+  (key mode, timecode source and type, pause audio, idle key) is refused whole with 400. It does not change
   ports, the registry, or the seed.
 - `/livez` is 200 while the process works, and 503 when the writer thread of an output has not moved for
   10 s (body and log name it). The writer never reads the library volume, so a volume that hangs does

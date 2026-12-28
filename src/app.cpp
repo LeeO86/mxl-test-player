@@ -183,6 +183,19 @@ void App::Impl::save_state() {
 // Presets and playlists are looked up by their id: one that is no text would make every lookup fail.
 static bool has_bad_id(const json& entry) { return entry.contains("id") && !entry.at("id").is_string(); }
 
+// An import with a word the player does not know is refused. (A PATCH takes the default for it.)
+static void check_words(const json& state) {
+    static const std::map<std::string, std::vector<std::string>> known{{"key_mode", {"off", "fill_key", "v210a"}},
+                                                                       {"tc_source", {"tai", "utc", "local", "media", "free"}},
+                                                                       {"atc", {"ltc", "vitc1", "vitc2", "ATC_LTC", "ATC_VITC1", "ATC_VITC2"}},
+                                                                       {"pause_audio", {"silence", "hold", "hold_tone"}},
+                                                                       {"idle_key", {"opaque", "transparent"}}};
+    for (const auto& o : state.value("outputs", json::array()))
+        for (const auto& [key, words] : known)
+            if (o.contains(key) && std::find(words.begin(), words.end(), o.at(key).get<std::string>()) == words.end())
+                throw Error("unknown " + key + ": " + o.at(key).get<std::string>());
+}
+
 // Throws when a value has the wrong type, before anything of it is used.
 static void check_state(const json& j) {
     if (!j.is_object()) throw Error("the state is not a JSON object");
@@ -238,7 +251,7 @@ void App::Impl::apply_state(const json& state, const std::string& client) {
         json settings = json::object();
         for (const char* key : kRestored)
             if (o.contains(key) && o.at(key) != st.at(key)) settings[key] = o.at(key);
-        if (!settings.empty()) outputs[i]->patch(settings);
+        if (!settings.empty()) outputs[i]->patch(settings, client);
         if (o.contains("burnin")) outputs[i]->set_burnin(burnin_from_json(o["burnin"]));
         if (o.contains("source")) outputs[i]->set_source(source_from_json(o["source"]));
         if (o.contains("transport")) outputs[i]->command(o["transport"].get<std::string>() == "pause" ? "pause" : o["transport"].get<std::string>() == "stop" ? "stop" : "play");
@@ -488,6 +501,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             auto doc = body_json();
             json state = doc.contains("state") ? doc.at("state") : doc;
             check_state(state);
+            check_words(state);
             for (const char* key : {"presets", "playlists"})
                 for (const auto& e : state.value(key, json::array()))
                     if (has_bad_id(e)) throw Error("an id in " + std::string(key) + " is not text");
@@ -667,15 +681,14 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                 return;
             }
             if (leaf.empty() && req.method == "DELETE") {
-                std::string users;
-                for (const auto& o : outputs)
-                    if (o->on_air(id)) users += (users.empty() ? "" : ", ") + o->status().value("label", "");
-                if (!users.empty()) {
-                    text(json{{"error", "the item is on air on " + users + ": play something else there first"}}, 409);
-                    return;
-                }
+                const auto on_air = [&]() -> std::string {
+                    std::string users;
+                    for (const auto& o : outputs)
+                        if (o->on_air(id)) users += (users.empty() ? "" : ", ") + o->status().value("label", "");
+                    return users.empty() ? "" : "the item is on air on " + users + ": play something else there first";
+                };
                 std::string err;
-                if (!library.remove(id, err)) {
+                if (!library.remove(id, err, on_air)) {
                     text(json{{"error", err}}, 409);
                     return;
                 }
