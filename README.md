@@ -50,7 +50,7 @@ Precedence is environment, then the JSON file (`--config`, else `PLAYER_CONFIG`,
 | `PLAYER_SPRITE_MAX_PX` | `512` | Moving-box sprite size (an animation's sprite frames) |
 | `MXL_DOMAIN_SCAN_PATH` | `/Volumes/mxl` | Parent of domain directories. No inputs are scanned |
 | `MXL_OUTPUT_DOMAIN_DIR` | `<scan>/player-<seed>` | This function's domain. Created if missing |
-| `MXL_OUTPUT_DOMAIN_ID` | UUIDv5(seed, `domain`) | Used when the domain is created. When it is set and an existing `domain_def.json` has another id, the player exits 78 and writes nothing there; when it is not set, the existing id is logged and kept |
+| `MXL_OUTPUT_DOMAIN_ID` | UUIDv5(seed, `domain`) | Used when the domain is created. When it is set and an existing `domain_def.json` has another id (capital letters do not matter), the player exits 78 and writes nothing there; when it is not set, the existing id is logged and kept |
 | `MXL_HISTORY_DURATION_NS` | `1000000000` | Written into `options.json` only when that file is created |
 | `MXL_CLEANUP_ON_EXIT` | `false` | Remove only this domain on shutdown. It stays while another process writes a flow in it (rolling update) |
 | `NMOS_REGISTRY_ADDRESS` | empty | Registration API host. Empty disables registration |
@@ -111,7 +111,7 @@ Widgets: operator screens can frame one output's transport. `GET /widgets` lists
 
 `master_enable: false` of a sender (IS-05, `master_video` and so on in the API, or the NMOS tab) stops writing its flow and removes it from the MXL domain. `true` brings back the same flow id. The other senders and the preview go on, the NMOS resources stay, and the state is kept over a restart.
 
-`/livez` is 200 while the process works. It is 503 when the writer thread of an output has not moved for 10 s; the body and the log name it.
+`/livez` is 200 while the process works. It is 503 when the writer thread of an output has not moved for 10 s; the body and the log name it. A registry, a client or a library volume that does not answer does not cause it.
 
 `/readyz` is 200 when the process is serving, the flow of every sender that is on is in the MXL domain and, if a registry is configured, the registry has accepted this node once since the start. Otherwise it is 503 and the body has a `reason`. The body is JSON: `{"status": "ok", "nmos_registered": true, "timing_trusted": true}`. A registry that is lost later does not change the code, only `nmos_registered` (also a metric).
 
@@ -139,6 +139,11 @@ python3 tests/integration/senders.py
 
 `keying.py` reads the MXL grains back with `build/player_grain_dump <domain> <flow id> <index|-N> <file>` (a lab tool built with the tests) and checks the alpha and key values.
 
-`THIRD_PARTY_LICENSES.md` lists what the image ships besides the player's own code. `tools/third_party_licenses.py <image>` writes it.
-
 `docs/contract-conformance.md` lists the requirements of the media function contract and how the player meets them. See `IMPLEMENTATION_PLAN.md` for the G1–G14 audit and `deploy/` for Compose, Kubernetes and Grafana.
+
+## Licence
+
+- **The source code in this repository is MIT** (`LICENSE`), except for the third-party files in `third_party/` and `assets/fonts/`, which keep their own licences.
+- **The container image is not only MIT.** It ships Ubuntu's build of FFmpeg, which is under the GPL (version 2 or later), and the player in it is linked with that FFmpeg. The player binary in the image is therefore distributed under the GPL, version 3, as a whole. Who passes the image on has to follow the GPL.
+
+`THIRD_PARTY_LICENSES.md` lists every part of the image with its licence and source. `tools/third_party_licenses.py <image>` writes it.
