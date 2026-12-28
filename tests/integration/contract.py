@@ -199,7 +199,9 @@ def nmos():
 
     http("PATCH", "/api/v1/outputs/0", {"format": "720p25"})
     flow = http("GET", "/api/v1/outputs/0")[1]["video_flow_id"]
-    wait("new flow in the registry", lambda: Registry.resources[sender]["flow_id"] == flow and flow in Registry.resources)
+    # The old flow is deleted after the new one is there.
+    wait("new flow in the registry", lambda: Registry.resources[sender]["flow_id"] == flow and flow in Registry.resources
+         and out["video_flow_id"] not in Registry.resources)
     expect(flow != out["video_flow_id"] and http("GET", active, port=NMOS)[1]["transport_params"][0]["mxl_flow_id"] == flow
            and out["video_flow_id"] not in Registry.resources, "format change: new flow in IS-04 and IS-05, old one deleted")
 
