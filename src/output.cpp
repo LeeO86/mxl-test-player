@@ -111,6 +111,10 @@ std::string clock_string(bool local) {
     return b;
 }
 
+std::int64_t steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 int parse_tc_frames(const std::string& tc, int fps) {
     // HH:MM:SS:FF or HH:MM:SS;FF
     if (tc.size() < 11) return 0;
@@ -474,7 +478,13 @@ void Output::loader_main() {
     }
 }
 
-void Output::reopen(const OutputConfig& cfg, const VideoFormat& fmt) {
+Output::FlowSet Output::wanted_flows(const OutputConfig& cfg) const {
+    return {master_v_.load(), master_a_.load(), master_d_.load() && cfg.anc, master_k_.load() && cfg.key_mode == KeyMode::FillKey};
+}
+
+void Output::reopen(const OutputConfig& cfg, const VideoFormat& fmt, const FlowSet& on) {
+    for (auto* task : {&video_task_, &audio_task_, &data_task_, &key_task_})
+        if (task->running.valid()) task->running.get();
     if (flows_open_) {
         video_.close(mxl_);
         audio_.close(mxl_);
@@ -483,33 +493,74 @@ void Output::reopen(const OutputConfig& cfg, const VideoFormat& fmt) {
         flows_open_ = false;
     }
     ids_ = derive_output_ids(node_, index_, fmt, cfg.audio_channels, cfg.key_mode == KeyMode::V210a);
-    restore_flows(cfg, fmt);
+    update_flows(cfg, fmt, on, true, true);
     flows_open_ = true;
 }
 
-bool Output::flows_present(const OutputConfig& cfg) const {
-    return video_.present() && audio_.present() && (!cfg.anc || data_.present()) && (cfg.key_mode != KeyMode::FillKey || key_.present());
+bool Output::flows_present(const FlowSet& on) const {
+    return (!on.video || video_.present()) && (!on.audio || audio_.present()) && (!on.data || data_.present()) && (!on.key || key_.present());
 }
 
-void Output::restore_flows(const OutputConfig& cfg, const VideoFormat& fmt) {
-    const auto defs = flow_defs(ids_, cfg, fmt);
-    // One audio block per grain: 960 samples at 50 per second, 800 or 801 at 59.94.
-    const auto gr = fmt.grain_rate();
-    const auto largest_grain = static_cast<std::uint32_t>((48000 * static_cast<std::int64_t>(gr.den) + gr.num - 1) / gr.num);
-    std::string error;
-    for (const auto& [flow, def] : {std::pair{&video_, &defs.video}, {&audio_, &defs.audio}, {&data_, &defs.data}, {&key_, &defs.key}}) {
-        if (def->empty() || flow->present()) continue;
-        if (flow->active()) log_warn("flow " + flow->id() + " was removed from outside: created again");
-        try {
-            mxl_.restore_domain();
-            flow->open(mxl_, *def, flow == &audio_ ? largest_grain : 0);
-        } catch (const std::exception& ex) {
-            error = std::string("flow open failed: ") + ex.what();
+bool Output::update_flows(const OutputConfig& cfg, const VideoFormat& fmt, const FlowSet& on, bool look, bool wait) {
+    struct Entry {
+        MxlFlow& flow;
+        FlowTask& task;
+        std::string FlowDefs::*def;
+        bool on;
+    };
+    bool changed = false;
+    bool busy = false;
+    for (const auto& [flow, task, def, wanted] : {Entry{video_, video_task_, &FlowDefs::video, on.video}, Entry{audio_, audio_task_, &FlowDefs::audio, on.audio},
+                                                  Entry{data_, data_task_, &FlowDefs::data, on.data}, Entry{key_, key_task_, &FlowDefs::key, on.key}}) {
+        if (task.running.valid()) {
+            if (task.running.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                busy = true;
+                continue;
+            }
+            task.running.get();
+            changed = true;
+        }
+        if (wanted ? !look || flow.present() : !flow.active()) continue;
+        changed = true;
+        const auto ids = derive_output_ids(node_, index_, fmt, cfg.audio_channels, cfg.key_mode == KeyMode::V210a);
+        // One audio block per grain: 960 samples at 50 per second, 800 or 801 at 59.94.
+        const auto gr = fmt.grain_rate();
+        const auto largest_grain = &flow == &audio_ ? static_cast<std::uint32_t>((48000 * static_cast<std::int64_t>(gr.den) + gr.num - 1) / gr.num) : 0;
+        auto apply = [this, &flow = flow, &error = task.error, json = flow_defs(ids, cfg, fmt).*def, wanted = wanted, largest_grain] {
+            apply_flow(flow, json, wanted, largest_grain, error);
+        };
+        if (wait) {
+            apply();
+        } else {
+            task.running = std::async(std::launch::async, std::move(apply));
+            busy = true;
         }
     }
-    if (!error.empty() && error != flow_error_) log_error(error);  // tried again, logged once
-    flow_error_ = error;
-    flows_ready_ = flows_present(cfg);
+    if (!busy && (look || changed)) flows_ready_ = flows_present(on);
+    return changed;
+}
+
+void Output::apply_flow(MxlFlow& flow, const std::string& def, bool on, std::uint32_t max_commit, std::string& last_error) {
+    if (!on) {
+        log_info("flow " + flow.id() + " released: its sender is off");
+        flow.close(mxl_);
+        return;
+    }
+    if (flow.active()) log_warn("flow " + flow.id() + " was removed from outside: created again");
+    std::string error;
+    try {
+        mxl_.restore_domain();
+        flow.open(mxl_, def, max_commit);
+    } catch (const std::exception& ex) {
+        error = std::string("flow open failed: ") + ex.what();
+    }
+    if (!error.empty() && error != last_error) log_error(error);  // tried again, logged once
+    last_error = error;
+}
+
+double Output::writer_stalled_s() const {
+    const auto beat = writer_beat_ms_.load();
+    return beat == 0 ? 0 : static_cast<double>(steady_ms() - beat) / 1000;
 }
 
 // The writer's side of the decode-ahead: frame `frame` of `media`, or null while it is not decoded
@@ -689,7 +740,9 @@ void Output::writer_main() {
     ClipAudio clip_audio;
     bool stream_held = false;
     auto next_flow_check = std::chrono::steady_clock::now();
+    FlowSet applied_on;
     while (!stop_) {
+        writer_beat_ms_ = steady_ms();
         OutputConfig cfg;
         SourceDesc src;
         VideoFormat fmt;
@@ -707,8 +760,9 @@ void Output::writer_main() {
             transport = transport_;
             loop = loop_;
         }
+        const FlowSet on = wanted_flows(cfg);
         if (gen != applied_gen_) {
-            reopen(cfg, fmt);
+            reopen(cfg, fmt, on);
             fill_slots.clear();  // new writers, new grain mappings
             key_slots.clear();
             applied_gen_ = gen;
@@ -720,17 +774,17 @@ void Output::writer_main() {
             }
             reader.close();
             reader_path.clear();
-        } else if (std::chrono::steady_clock::now() >= next_flow_check) {
-            // Files removed from the domain while the writer still holds them: every reader has lost
-            // the flow, and MXL reports nothing. The new files are new slots.
-            next_flow_check = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-            flows_ready_ = flows_present(cfg);
-            if (!flows_ready_) {
-                restore_flows(cfg, fmt);
-                fill_slots.clear();
+        } else {
+            // A sender was switched, or files were removed from the domain while the writer still
+            // holds them: every reader has lost the flow, and MXL reports nothing.
+            const bool look = on != applied_on || std::chrono::steady_clock::now() >= next_flow_check;
+            if (look) next_flow_check = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            if (update_flows(cfg, fmt, on, look, false)) {
+                fill_slots.clear();  // the new files are new slots
                 key_slots.clear();
             }
         }
+        applied_on = on;
         auto media = published_.load();
         if (!media) media = std::make_shared<const Media>();
         // A video that streams from its mezzanine; else the stream thread lets go of the old one.
@@ -827,10 +881,10 @@ void Output::writer_main() {
         if (!frame) frame = std::make_shared<Frame>();  // both held by thumbnail readers
         std::vector<std::uint8_t>& full = frame->v210;
         if (full.size() != full_bytes) full.assign(full_bytes, 0);
-        const bool write_v = master_v_.load();
-        const bool write_a = master_a_.load();
-        const bool write_d = master_d_.load() && cfg.anc;
-        const bool write_k = master_k_.load() && cfg.key_mode == KeyMode::FillKey;
+        const bool write_v = on.video && !video_task_.running.valid();
+        const bool write_a = on.audio && !audio_task_.running.valid();
+        const bool write_d = on.data && !data_task_.running.valid();
+        const bool write_k = on.key && !key_task_.running.valid();
         const bool v210a = cfg.key_mode == KeyMode::V210a;
         const std::size_t a10_bytes = v210a ? alpha10_size(fmt.width, fmt.height) : 0;
         // A progressive grain is rendered straight into the MXL grain (the fill, then the v210a
@@ -1168,6 +1222,8 @@ void Output::writer_main() {
             }
         }
     }
+    for (auto* task : {&video_task_, &audio_task_, &data_task_, &key_task_})
+        if (task->running.valid()) task->running.get();
     if (flows_open_) {
         video_.close(mxl_);
         audio_.close(mxl_);

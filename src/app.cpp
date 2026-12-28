@@ -19,6 +19,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <unistd.h>
@@ -122,6 +123,9 @@ struct App::Impl {
     std::map<std::string, Upload> uploads;
     std::mutex mu;
     std::string state_error;  // the last one logged
+    std::mutex nmos_mu;  // refresh_nmos(): the outputs are read and handed over as one step
+    std::set<std::string> same_labels;  // used by more than one output, as logged last (nmos_mu)
+    std::atomic<bool> stalled{false};  // /livez answered 503 last
     std::mutex state_mu;  // one writer of the state file at a time (HTTP threads, outputs, IS-05)
     std::atomic<bool> stop{false};
     std::atomic<bool> shut{false};
@@ -137,6 +141,7 @@ struct App::Impl {
     void load_state();
     void apply_state(const json& j);
     std::string not_ready_reason() const;
+    std::string stalled_thread() const;
     void refresh_nmos();
     json metrics() const;
     void handle(const HttpRequest& req, HttpResponse& res);
@@ -238,6 +243,13 @@ void App::Impl::apply_state(const json& state) {
 }
 
 void App::Impl::refresh_nmos() {
+    std::lock_guard lock(nmos_mu);
+    std::set<std::string> labels, same;
+    for (const auto& o : outputs)
+        if (const auto label = o->status().value("label", ""); !labels.insert(label).second) same.insert(label);
+    for (const auto& label : same)
+        if (!same_labels.count(label)) log_warn("more than one output has the label \"" + label + "\": they look the same in NMOS and in a multiviewer");
+    same_labels = same;
     NmosModel m;
     m.node_id = node.str();
     m.device_id = uuid_v5(node, "device").str();
@@ -332,6 +344,15 @@ std::string App::Impl::not_ready_reason() const {
     return {};
 }
 
+// The writer of an output goes round for every grain, whatever the output plays: when it stands
+// still for 10 s only a restart helps. It never waits for the registry, the library or a client.
+std::string App::Impl::stalled_thread() const {
+    for (const auto& o : outputs)
+        if (const double s = o->writer_stalled_s(); s >= 10)
+            return "the writer thread of output " + std::to_string(o->index() + 1) + " has not moved for " + std::to_string(static_cast<int>(s)) + " s";
+    return {};
+}
+
 void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
     if (widget_path(req.path)) {
         // The widget page is the UI's index.html; main.js mounts the widget for /widget/ paths.
@@ -350,7 +371,13 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
     };
     const auto& path = req.path;
     if (path == "/livez") {
-        res.set_text("ok\n", "text/plain");
+        const auto stuck = stalled_thread();
+        if (const bool now = !stuck.empty(); stalled.exchange(now) != now) {
+            if (now) log_error("livez: " + stuck);
+            else log_info("livez: all writer threads run again");
+        }
+        res.status = stuck.empty() ? 200 : 503;
+        res.set_text(stuck.empty() ? "ok\n" : stuck + "\n", "text/plain");
         return;
     }
     if (path == "/readyz") {
@@ -378,6 +405,8 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
         os << "# TYPE mxl_test_player_library_bytes gauge\n# TYPE mxl_test_player_upload_bytes_total counter\n";
         os << "# TYPE mxl_test_player_conversion_jobs gauge\n# TYPE mxl_test_player_source_info gauge\n";
         os << "# TYPE mxl_test_player_conversion_duration_seconds histogram\n";
+        os << "# HELP mxl_test_player_sender_enabled 0 while the sender is off (IS-05 master_enable): its flow is not in the domain\n";
+        os << "# TYPE mxl_test_player_sender_enabled gauge\n";
         for (auto& o : outputs) {
             const auto st = o->status();
             const std::string tr = st.value("transport", "stop");
@@ -390,6 +419,10 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             os << "mxl_test_player_stream_missed_total{output=\"" << o->index() << "\"} " << o->stream_missed() << "\n";
             os << "mxl_test_player_ram_clip_bytes{output=\"" << o->index() << "\"} " << o->ram_bytes() << "\n";
             os << "mxl_test_player_source_info{output=\"" << o->index() << "\",source=\"" << st["source"].value("type", "pattern") << "\"} 1\n";
+            for (const std::string role : {"video", "audio", "data", "key"}) {
+                if ((role == "data" && !st.value("anc", true)) || (role == "key" && st.value("key_mode", "off") != "fill_key")) continue;
+                os << "mxl_test_player_sender_enabled{output=\"" << o->index() << "\",sender=\"" << role << "\"} " << st.value("master_" + role, true) << "\n";
+            }
         }
         os << "# TYPE mxl_test_player_ram_budget_used_bytes gauge\nmxl_test_player_ram_budget_used_bytes " << library.ram_used() << "\n";
         int counts[4] = {};
@@ -470,6 +503,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                     if (has_bad_id(e)) throw Error("an id in " + std::string(key) + " is not text");
             if (!state.contains("outputs") && !state.contains("presets") && !state.contains("playlists")) throw Error("no outputs, presets or playlists in it");
             apply_state(state);
+            refresh_nmos();
             save_state();
             text(json{{"ok", true}});
             return;
@@ -896,23 +930,27 @@ App::App(Config cfg) : impl_(new Impl(std::move(cfg))) {
         else impl_->cfg.font_dir = "assets/fonts";
     }
     impl_->web_root = find_web_root(impl_->cfg);
-    impl_->mxl.open(impl_->cfg.mxl_domain_dir, impl_->domain_id, impl_->cfg.history_duration_ns);
+    impl_->mxl.open(impl_->cfg.mxl_domain_dir, impl_->domain_id, impl_->cfg.history_duration_ns, !impl_->cfg.mxl_domain_id.empty());
     impl_->domain_id = impl_->mxl.domain_id();
     for (int i = 0; i < impl_->cfg.outputs; ++i) {
         auto o = std::make_unique<Output>(i, impl_->cfg.output_configs[static_cast<std::size_t>(i)], impl_->cfg.format, impl_->mxl, impl_->library,
                                           impl_->node, impl_->cfg.font_dir, impl_->cfg.ram_clip_max_s,
                                           impl_->cfg.preroll_frames);
-        o->on_change = [this] { impl_->save_state(); };
         impl_->outputs.push_back(std::move(o));
     }
     impl_->load_state();
-    for (auto& o : impl_->outputs) o->start();
+    for (auto& o : impl_->outputs) {
+        // Only now: a half restored state must not replace the saved one.
+        o->on_change = [this] { impl_->save_state(); };
+        o->start();
+    }
     impl_->library.on_change = [this] {
         for (auto& o : impl_->outputs) o->library_changed();
     };
     impl_->library.start();
     impl_->nmos.on_master = [this](const std::string& id, bool en) {
         for (auto& o : impl_->outputs) o->set_master(id, en);
+        impl_->refresh_nmos();
         impl_->save_state();  // the enable flags come back after a restart
     };
     impl_->refresh_nmos();
