@@ -14,7 +14,6 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
-#include <random>
 #include <sstream>
 
 namespace mtp {
@@ -67,26 +66,9 @@ LibraryItem item_from_json(const json& el) {
 // the new one, never a part of one, and a file that cannot be written leaves the old one as it
 // was. A failure is logged (it was silent before 1.3.1).
 bool write_json_atomic(const fs::path& path, const json& j) {
-    // Unique per write: two processes on one library (an old and a new pod) never share it.
-    const auto tmp = fs::path(path.string() + ".tmp-" + std::to_string(std::random_device{}()));
-    std::error_code ec;
-    {
-        std::ofstream out(tmp, std::ios::trunc);
-        out << j.dump(2, ' ', false, json::error_handler_t::replace);  // invalid UTF-8 does not throw
-        out.close();
-        if (!out) {
-            log_error("library: cannot write " + tmp.string() + "; " + path.filename().string() + " is not updated");
-            fs::remove(tmp, ec);
-            return false;
-        }
-    }
-    fs::rename(tmp, path, ec);
-    if (ec) {
-        log_error("library: cannot replace " + path.string() + " (" + ec.message() + ")");
-        fs::remove(tmp, ec);
-        return false;
-    }
-    return true;
+    const auto error = write_file_atomic(path.string(), j.dump(2, ' ', false, json::error_handler_t::replace));  // invalid UTF-8 does not throw
+    if (!error.empty()) log_error("library: " + error + "; " + path.filename().string() + " is not updated");
+    return error.empty();
 }
 
 std::uint64_t dir_bytes(const fs::path& p) {
@@ -481,6 +463,11 @@ std::vector<ConvertJob> Library::jobs() const {
     return jobs_;
 }
 
+ConversionDurations Library::conversion_durations() const {
+    std::lock_guard lock(mu_);
+    return durations_;
+}
+
 std::uint64_t Library::total_bytes() const {
     std::lock_guard lock(mu_);
     return bytes_;
@@ -564,6 +551,9 @@ void Library::worker() {
                     j.duration_s = secs;
                 }
             }
+            ++durations_.count;
+            durations_.sum += secs;
+            for (std::size_t k = 0; k < durations_.bounds.size(); ++k) durations_.counts[k] += secs <= durations_.bounds[k];
             save_index();
             bytes_ = dir_bytes(cfg_.library_dir);
         }

@@ -121,10 +121,12 @@ struct App::Impl {
     std::vector<json> playlists;
     std::map<std::string, Upload> uploads;
     std::mutex mu;
+    std::string state_error;  // the last one logged
     std::mutex state_mu;  // one writer of the state file at a time (HTTP threads, outputs, IS-05)
     std::atomic<bool> stop{false};
     std::atomic<bool> shut{false};
     std::atomic<int> code{0};
+    std::atomic<std::uint64_t> upload_bytes{0};  // received since the start
     std::thread meter_thread;
     void shutdown_now();
 
@@ -133,6 +135,8 @@ struct App::Impl {
 
     void save_state();
     void load_state();
+    void apply_state(const json& j);
+    std::string not_ready_reason() const;
     void refresh_nmos();
     json metrics() const;
     void handle(const HttpRequest& req, HttpResponse& res);
@@ -165,8 +169,28 @@ void App::Impl::save_state() {
     }
     std::error_code ec;
     fs::create_directories(fs::path(cfg.state_path).parent_path(), ec);
-    std::ofstream f(cfg.state_path);
-    f << json{{"outputs", arr}, {"presets", presets}, {"playlists", playlists}}.dump(2);
+    const auto error = write_file_atomic(cfg.state_path, json{{"outputs", arr}, {"presets", presets}, {"playlists", playlists}}.dump(2));
+    if (error != state_error && !error.empty()) log_error("state: " + error + "; the last saved state stays");  // once, not at every change
+    state_error = error;
+}
+
+// Throws when a value has the wrong type, before anything of it is used.
+static void check_state(const json& j) {
+    if (!j.is_object()) throw Error("the state is not a JSON object");
+    for (const char* key : {"outputs", "presets", "playlists"}) {
+        if (!j.contains(key)) continue;
+        if (!j.at(key).is_array()) throw Error(std::string(key) + " is not a list");
+        for (const auto& e : j.at(key))
+            if (!e.is_object()) throw Error("an entry of " + std::string(key) + " is not an object");
+    }
+    if (!j.contains("outputs")) return;
+    for (const auto& o : j.at("outputs")) {
+        if (o.contains("burnin")) burnin_from_json(o.at("burnin"));
+        if (o.contains("source")) source_from_json(o.at("source"));
+        if (o.contains("transport")) (void)o.at("transport").get<std::string>();
+        for (const char* key : {"master_video", "master_audio", "master_data", "master_key"})
+            if (o.contains(key)) (void)o.at(key).get<bool>();
+    }
 }
 
 void App::Impl::load_state() {
@@ -175,9 +199,20 @@ void App::Impl::load_state() {
     json j;
     try {
         in >> j;
-    } catch (...) {
+        check_state(j);
+    } catch (const std::exception& ex) {
+        // Kept for a look: the first change writes a new state file.
+        const auto aside = cfg.state_path + ".invalid";
+        std::error_code ec;
+        fs::rename(cfg.state_path, aside, ec);
+        log_error("state: " + cfg.state_path + " cannot be read (" + ex.what() + "): start without it" + (ec ? "" : ", kept as " + aside));
         return;
     }
+    apply_state(j);
+}
+
+void App::Impl::apply_state(const json& state) {
+    json j = state;
     if (j.contains("presets") && j["presets"].is_array()) presets = j["presets"].get<std::vector<json>>();
     if (j.contains("playlists") && j["playlists"].is_array()) playlists = j["playlists"].get<std::vector<json>>();
     if (!j.contains("outputs")) return;
@@ -284,6 +319,13 @@ json App::Impl::metrics() const {
     return json();  // placeholder, real text returned by handle
 }
 
+std::string App::Impl::not_ready_reason() const {
+    for (const auto& o : outputs)
+        if (!o->flows_ready()) return "the flows of output " + std::to_string(o->index() + 1) + " do not exist";
+    if (nmos.registry_configured() && !nmos.was_registered()) return "not registered at the NMOS registry yet";
+    return {};
+}
+
 void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
     if (widget_path(req.path)) {
         // The widget page is the UI's index.html; main.js mounts the widget for /widget/ paths.
@@ -306,12 +348,11 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
         return;
     }
     if (path == "/readyz") {
-        if (nmos.registry_configured() && !nmos.registered()) {
-            res.status = 503;
-            res.set_text("not registered\n", "text/plain");
-            return;
-        }
-        res.set_text("ok\n", "text/plain");
+        // A registry that is lost later does not change the code: the player goes on playing.
+        const auto reason = not_ready_reason();
+        json body{{"status", reason.empty() ? "ok" : "not ready"}, {"nmos_registered", nmos.registered()}, {"timing_trusted", timing_trusted()}};
+        if (!reason.empty()) body["reason"] = reason;
+        text(body, reason.empty() ? 200 : 503);
         return;
     }
     if (path == "/statusz") {
@@ -322,6 +363,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
     }
     if (path == "/metrics") {
         std::ostringstream os;
+        os.precision(15);
         os << "# HELP mxl_test_player_grains_written_total Grains committed\n# TYPE mxl_test_player_grains_written_total counter\n";
         os << "# TYPE mxl_test_player_underruns_total counter\n# TYPE mxl_test_player_loops_total counter\n";
         os << "# TYPE mxl_test_player_output_state gauge\n# TYPE mxl_test_player_decode_ahead_frames gauge\n";
@@ -352,17 +394,23 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             else if (j.state == "running") k = 1;
             else if (j.state == "failed") k = 3;
             counts[k]++;
-            if (j.duration_s > 0) os << "mxl_test_player_conversion_duration_seconds_sum " << j.duration_s << "\n";
         }
+        const auto durations = library.conversion_durations();
+        for (std::size_t k = 0; k < durations.bounds.size(); ++k)
+            os << "mxl_test_player_conversion_duration_seconds_bucket{le=\"" << durations.bounds[k] << "\"} " << durations.counts[k] << "\n";
+        os << "mxl_test_player_conversion_duration_seconds_bucket{le=\"+Inf\"} " << durations.count << "\n";
+        os << "mxl_test_player_conversion_duration_seconds_sum " << durations.sum << "\n";
+        os << "mxl_test_player_conversion_duration_seconds_count " << durations.count << "\n";
         for (int k = 0; k < 4; ++k) os << "mxl_test_player_conversion_jobs{state=\"" << names[k] << "\"} " << counts[k] << "\n";
         os << "mxl_test_player_library_items " << library.item_count() << "\n";
         os << "mxl_test_player_library_bytes " << library.total_bytes() << "\n";
-        std::uint64_t up = 0;
-        {
-            std::lock_guard lock(mu);
-            for (const auto& u : uploads) up += u.second.size;
-        }
-        os << "mxl_test_player_upload_bytes_total " << up << "\n";
+        os << "mxl_test_player_upload_bytes_total " << upload_bytes << "\n";
+        os << "# HELP mxl_test_player_nmos_registered 1 while the NMOS registry has this node\n# TYPE mxl_test_player_nmos_registered gauge\n";
+        os << "mxl_test_player_nmos_registered " << nmos.registered() << "\n";
+        os << "# HELP mxl_test_player_timing_trusted 1 when the host clock knows the TAI offset (37 s)\n# TYPE mxl_test_player_timing_trusted gauge\n";
+        os << "mxl_test_player_timing_trusted " << timing_trusted() << "\n";
+        os << "# TYPE mxl_test_player_build_info gauge\n";
+        os << "mxl_test_player_build_info{version=\"" PLAYER_VERSION "\",mxl_revision=\"" PLAYER_MXL_REVISION "\"} 1\n";
         res.set_text(os.str(), "text/plain; version=0.0.4");
         return;
     }
@@ -408,13 +456,9 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
         if (path == "/api/v1/config/import" && req.method == "POST") {
             auto doc = body_json();
             json state = doc.contains("state") ? doc.at("state") : doc;
-            {
-                std::ofstream f(cfg.state_path);
-                f << state.dump(2);
-            }
-            if (state.contains("presets")) presets = state.at("presets").get<std::vector<json>>();
-            if (state.contains("playlists")) playlists = state.at("playlists").get<std::vector<json>>();
-            load_state();
+            check_state(state);
+            if (!state.contains("outputs") && !state.contains("presets") && !state.contains("playlists")) throw Error("no outputs, presets or playlists in it");
+            apply_state(state);
             save_state();
             text(json{{"ok", true}});
             return;
@@ -690,6 +734,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                     return;
                 }
                 it->second.chunks[num] = dest;
+                upload_bytes += req.body.size();
                 text(json{{"ok", true}, {"chunk", num}, {"bytes", req.body.size()}});
                 return;
             }
@@ -876,6 +921,8 @@ App::App(Config cfg) : impl_(new Impl(std::move(cfg))) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     });
+    if (!timing_trusted())
+        log_warn("the host's TAI offset is " + std::to_string(host_tai_offset()) + " s, not 37: grain times are wrong, check the time service");
     log_info("web :" + std::to_string(impl_->cfg.web_port) + " nmos :" + std::to_string(impl_->cfg.nmos_port));
 }
 

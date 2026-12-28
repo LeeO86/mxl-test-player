@@ -40,6 +40,9 @@ class Registry(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0") or 0)
         raw = self.rfile.read(length) if length else b""
+        if not self.query_ok:
+            self._code(503, b"")
+            return
         if self.path.startswith("/x-nmos/registration/v1.3/resource"):
             try:
                 doc = json.loads(raw.decode() or "{}")
@@ -150,7 +153,7 @@ def main():
                 break
             time.sleep(0.1)
         if not saw_503:
-            raise SystemExit("expected /readyz 503 before the Query API lists the node")
+            raise SystemExit("expected /readyz 503 before the registry takes the node")
         Registry.query_ok = True
         deadline = time.time() + 15
         while time.time() < deadline:

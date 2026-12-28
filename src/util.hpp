@@ -94,4 +94,13 @@ inline std::uint32_t hash_u64(std::uint64_t x) {
     return static_cast<std::uint32_t>(x);
 }
 
+// Writes to a temporary file, syncs it and renames it: a reader or a crash sees the old file or the
+// new one, never a part of one, and a full volume leaves the old one as it was. Empty or the error.
+std::string write_file_atomic(const std::string& path, const std::string& text);
+
+// TAI - UTC of the host clock in seconds. Every grain index comes from CLOCK_TAI, which is right only
+// when the kernel knows the offset; hosts without a time service often have 0.
+int host_tai_offset();
+inline bool timing_trusted() { return host_tai_offset() == 37; }  // since 2017; a leap second changes it
+
 }  // namespace mtp

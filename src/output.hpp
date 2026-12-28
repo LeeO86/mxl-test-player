@@ -60,6 +60,8 @@ public:
     // flow_def.json of every flow this output writes (also its IS-04 flows).
     std::vector<std::string> flow_definitions() const;
     VideoFormat format() const;
+    // Every flow of the output is in the domain (looked at twice a second).
+    bool flows_ready() const { return flows_ready_.load(); }
     std::uint64_t grains() const { return grains_.load(); }
     std::uint64_t underruns() const { return underruns_.load(); }
     std::uint64_t loops_done() const { return loops_.load(); }
@@ -185,6 +187,7 @@ private:
 
     MxlFlow video_, audio_, data_, key_;
     bool flows_open_ = false;
+    std::atomic<bool> flows_ready_{false};
     std::string flow_error_;  // the last one logged
 
     struct Sprite {

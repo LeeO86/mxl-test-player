@@ -939,6 +939,21 @@ TEST_CASE("the sync beep signal beeps on the sync frame only") {
     CHECK(goertzel_amplitude(audio.data() + 960, 960, 1000.0, 48000.0) > 0.05);
 }
 
+TEST_CASE("a file that cannot be written leaves the old one") {
+    const auto dir = std::filesystem::temp_directory_path() / ("mtp-atomic-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    const auto path = (dir / "state.json").string();
+    CHECK(write_file_atomic(path, "one").empty());
+    CHECK(write_file_atomic(path, "two").empty());
+    std::string text;
+    std::ifstream(path) >> text;
+    CHECK(text == "two");
+    CHECK(std::distance(std::filesystem::directory_iterator(dir), {}) == 1);  // no temporary file left
+    CHECK_FALSE(write_file_atomic((dir / "missing" / "state.json").string(), "x").empty());
+    std::filesystem::remove(path);
+    std::filesystem::remove(dir);
+}
+
 TEST_CASE("clip audio has no gap at 59.94, over the loop and from field to field") {
     const Rational rate{60000, 1001};
     const std::int64_t frames = 100;
