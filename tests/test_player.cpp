@@ -1281,7 +1281,7 @@ TEST_CASE("platform settings, aliases and announce address") {
     const char* env[] = {"NMOS_SEED=sport-player",
                          "HOST_ID=should-not-win",
                          "NMOS_LABEL=Sport",
-                         "NMOS_TAGS={\"urn:x-srf:production\":[\"sport-sa\"],\"urn:x-srf:function\":[\"player1\"]}",
+                         "NMOS_TAGS={\"urn:x-example:production\":[\"sport\"],\"urn:x-example:function\":[\"player1\"]}",
                          "NMOS_REGISTRY_ADDRESS=10.0.0.5",
                          "NMOS_REGISTRY_PORT=4000",
                          "NMOS_HOST_ADDRESS=10.1.2.3",
@@ -1296,7 +1296,7 @@ TEST_CASE("platform settings, aliases and announce address") {
     auto cfg = load_config("", env);
     CHECK(cfg.nmos_seed == "sport-player");
     CHECK(cfg.nmos_label == "Sport");
-    CHECK(cfg.nmos_tags["urn:x-srf:production"][0] == "sport-sa");
+    CHECK(cfg.nmos_tags["urn:x-example:production"][0] == "sport");
     CHECK(cfg.nmos_query_address == "10.0.0.5");
     CHECK(cfg.nmos_query_port == 4001);
     CHECK(cfg.nmos_host_address == "10.1.2.3");
@@ -1691,4 +1691,27 @@ TEST_CASE("stopping the server waits for its connection threads") {
         ::close(ui);
         ::close(idle);
     }
+}
+
+TEST_CASE("idle connections make room for a new request") {
+    const int port = 18571;
+    HttpServer server;
+    server.start(port, [](const HttpRequest&, HttpResponse& res) { res.set_text("{\"ok\":true}"); });
+    std::vector<int> idle;
+    for (int i = 0; i < 300; ++i) idle.push_back(connect_local(port));  // they send nothing and stay open
+    const int fd = connect_local(port);
+    REQUIRE(fd >= 0);
+    timeval tv{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    const std::string request = "GET /livez HTTP/1.1\r\nHost: x\r\n\r\n";
+    ::send(fd, request.data(), request.size(), 0);
+    char buf[64] = {};
+    CHECK(::recv(fd, buf, sizeof(buf) - 1, 0) > 0);
+    CHECK(std::string(buf).rfind("HTTP/1.1 200", 0) == 0);
+    // The oldest ones were closed, the newest are still open.
+    ::setsockopt(idle.front(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    CHECK(::recv(idle.front(), buf, sizeof(buf), 0) == 0);
+    CHECK(::recv(idle.back(), buf, sizeof(buf), MSG_DONTWAIT) < 0);
+    ::close(fd);
+    for (const int f : idle) ::close(f);
 }

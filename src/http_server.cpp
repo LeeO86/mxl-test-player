@@ -10,8 +10,11 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <sstream>
+#include <system_error>
+#include <utility>
 
 namespace mtp {
 namespace {
@@ -109,6 +112,11 @@ void write_all(int fd, const char* p, std::size_t n) {
 // A web UI that falls this far behind with the ticks is dropped (its UI reconnects).
 constexpr std::size_t kMaxQueuedBytes = 1 << 20;
 
+// Connections that send nothing must not use up the file descriptors, /livez needs one: a request has
+// this long to arrive, and beyond the limit the oldest connection makes room for a new one.
+constexpr int kRequestTimeoutS = 10;
+constexpr std::size_t kMaxConnections = 128;
+
 std::string peer_of(int fd) {
     sockaddr_in addr{};
     socklen_t len = sizeof(addr);
@@ -192,7 +200,7 @@ void HttpServer::stop() {
     // Wake every serve() thread (web UIs and requests still waiting for data) and wait until all
     // have ended: until then they use this object's locks and handler.
     std::unique_lock lock(conns_mu_);
-    for (int fd : conns_) shutdown(fd, SHUT_RDWR);  // its serve() thread closes it
+    for (const auto& [fd, info] : conns_) shutdown(fd, SHUT_RDWR);  // its serve() thread closes it
     conns_cv_.wait(lock, [this] { return conns_.empty(); });
 }
 
@@ -207,18 +215,51 @@ void HttpServer::end_conn(int fd) {
     close(fd);
 }
 
+void HttpServer::set_conn(int fd, Conn state) {
+    std::lock_guard lock(conns_mu_);
+    if (const auto it = conns_.find(fd); it != conns_.end()) it->second.state = state;
+}
+
+// Ends the oldest connection without a complete request, else the oldest web UI (it reconnects).
+// Its serve() thread closes it. False when every connection is being answered.
+bool HttpServer::close_oldest() {
+    std::lock_guard lock(conns_mu_);
+    auto oldest = conns_.end();
+    for (auto it = conns_.begin(); it != conns_.end(); ++it) {
+        if (it->second.closing || it->second.state == Conn::Busy) continue;
+        if (oldest == conns_.end() || std::pair(it->second.state, it->second.number) < std::pair(oldest->second.state, oldest->second.number)) oldest = it;
+    }
+    if (oldest == conns_.end()) return false;
+    oldest->second.closing = true;
+    shutdown(oldest->first, SHUT_RDWR);
+    return true;
+}
+
 void HttpServer::accept_loop() {
     while (!stop_) {
         const int fd = accept(listen_fd_, nullptr, nullptr);
         if (fd < 0) {
             if (stop_) break;
+            if (errno == EMFILE || errno == ENFILE) close_oldest();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
+        std::size_t open = 0;
         {
             std::lock_guard lock(conns_mu_);
-            conns_.insert(fd);
+            open = conns_.size();
+            conns_[fd] = ConnInfo{++accepted_, Conn::Busy, false};
         }
-        std::thread(&HttpServer::serve, this, fd).detach();
+        if (open >= kMaxConnections && !close_oldest()) {
+            end_conn(fd);
+            continue;
+        }
+        set_conn(fd, Conn::Waiting);
+        try {
+            std::thread(&HttpServer::serve, this, fd).detach();
+        } catch (const std::system_error&) {  // no more threads
+            end_conn(fd);
+        }
     }
 }
 
@@ -266,6 +307,9 @@ void HttpServer::serve(int fd) {
     // A client that stops reading its answer holds this thread 2 s at most.
     timeval timeout{2, 0};
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    timeout = {kRequestTimeoutS, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kRequestTimeoutS);
     std::string header;
     char buf[4096];
     while (header.find("\r\n\r\n") == std::string::npos) {
@@ -275,7 +319,7 @@ void HttpServer::serve(int fd) {
             return;
         }
         header.append(buf, buf + n);
-        if (header.size() > 1024 * 1024) {
+        if (header.size() > 1024 * 1024 || std::chrono::steady_clock::now() > deadline) {
             end_conn(fd);
             return;
         }
@@ -319,6 +363,9 @@ void HttpServer::serve(int fd) {
         std::string resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
                            ws_accept(key) + "\r\n\r\n";
         write_all(fd, resp.data(), resp.size());
+        timeout = {0, 0};  // a UI sends nothing
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        set_conn(fd, Conn::WebSocket);
         auto client = std::make_shared<WsClient>();
         client->fd = fd;
         client->peer = peer_of(fd);
@@ -346,10 +393,14 @@ void HttpServer::serve(int fd) {
     req.body.assign(rest.begin(), rest.end());
     while (req.body.size() < content_length) {
         const ssize_t n = recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
+        if (n <= 0) {  // cut off: a part of a body is not handled
+            end_conn(fd);
+            return;
+        }
         req.body.insert(req.body.end(), buf, buf + n);
     }
     if (req.body.size() > content_length) req.body.resize(content_length);
+    set_conn(fd, Conn::Busy);
     HttpResponse res;
     try {
         if (handler_) handler_(req, res);

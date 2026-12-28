@@ -7,7 +7,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -53,6 +52,9 @@ private:
     void accept_loop();
     void serve(int fd);
     void end_conn(int fd);
+    enum class Conn { Waiting, WebSocket, Busy };  // Waiting: the request is not complete
+    void set_conn(int fd, Conn state);
+    bool close_oldest();
     void add_ws(const std::shared_ptr<WsClient>& client);
     void drop_ws(const std::shared_ptr<WsClient>& client);
 
@@ -65,7 +67,13 @@ private:
     // empty, so no thread uses this object after stop().
     std::mutex conns_mu_;
     std::condition_variable conns_cv_;
-    std::set<int> conns_;
+    struct ConnInfo {
+        std::uint64_t number = 0;  // counts up, the oldest has the lowest
+        Conn state = Conn::Waiting;
+        bool closing = false;
+    };
+    std::map<int, ConnInfo> conns_;
+    std::uint64_t accepted_ = 0;
     std::mutex ws_mu_;
     std::vector<std::shared_ptr<WsClient>> ws_;
 };
