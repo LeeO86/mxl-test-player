@@ -15,7 +15,7 @@ cd web && npm install && npm run build && cd ..
 
 Open `http://localhost:8130`.
 
-Container images are `ghcr.io/leeo86/mxl-test-player`. Pushes to `main` publish `nightly-dev` and `git-<sha7>`. A tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y` and `X`. `nightly-dev` is the only tag that moves. A tag must match the version in `CMakeLists.txt` and in the deployment example and needs its CHANGELOG section; the workflow then also creates the GitHub release with the image digest. The workflow is `.github/workflows/container.yaml` and the image is `docker/Dockerfile` (uid 1000).
+Container images are `ghcr.io/leeo86/mxl-test-player`. Pushes to `main` publish `nightly-dev` and `git-<sha7>`. A tag `vX.Y.Z` publishes `X.Y.Z` after all tests of that commit have passed. `nightly-dev` is the only tag that moves. A tag must match the version in `CMakeLists.txt` and in the deployment example and needs its CHANGELOG section; the workflow then also creates the GitHub release with the image digest. The workflow is `.github/workflows/container.yaml` and the image is `docker/Dockerfile` (uid 1000).
 
 ```bash
 docker build -f docker/Dockerfile -t mxl-test-player .
@@ -27,11 +27,11 @@ The platform mounts `/Volumes/mxl`, sets uid 1000, and injects the pod IP as `NM
 
 ## Settings
 
-Precedence is environment, then the JSON file (`--config`, else `PLAYER_CONFIG`, else `$CONFIG_DIR/player.json`), then the defaults. Unknown variables are ignored. Invalid values exit 78. A port that cannot be bound exits 75. SIGTERM exits 143. A clean stop exits 0.
+Precedence is environment, then the JSON file (`--config`, else `PLAYER_CONFIG`, else `$CONFIG_DIR/player.json`), then the defaults. Unknown variables are ignored. Invalid values exit 78. Yes/no settings take `true/false`, `1/0`, `yes/no` and `on/off` in any case. A port that cannot be bound exits 75. SIGTERM exits 143. A clean stop exits 0.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `CONFIG_DIR` | `/config` | Only directory the process writes for its own state |
+| `CONFIG_DIR` | `/config` | Only directory the process writes for its own state. `STATE_DIR` is a second name for it; both set to different values exit 78 |
 | `PLAYER_CONFIG` | `$CONFIG_DIR/player.json` | Config file path. Alias of `--config` |
 | `PLAYER_STATE` | `$CONFIG_DIR/state.json` | Alias of the state file path |
 | `PLAYER_FORMAT` | `1080p50` | Platform format (`1080i25` and `1080i29.97` are top field first; `1080i25bff` and `1080i29.97bff` bottom field first) |
@@ -50,7 +50,7 @@ Precedence is environment, then the JSON file (`--config`, else `PLAYER_CONFIG`,
 | `PLAYER_SPRITE_MAX_PX` | `512` | Moving-box sprite size (an animation's sprite frames) |
 | `MXL_DOMAIN_SCAN_PATH` | `/Volumes/mxl` | Parent of domain directories. No inputs are scanned |
 | `MXL_OUTPUT_DOMAIN_DIR` | `<scan>/player-<seed>` | This function's domain. Created if missing |
-| `MXL_OUTPUT_DOMAIN_ID` | UUIDv5(seed, `domain`) | Used when the domain is created; a different existing id is logged and kept |
+| `MXL_OUTPUT_DOMAIN_ID` | UUIDv5(seed, `domain`) | Used when the domain is created. When it is set and an existing `domain_def.json` has another id, the player exits 78 and writes nothing there; when it is not set, the existing id is logged and kept |
 | `MXL_HISTORY_DURATION_NS` | `1000000000` | Written into `options.json` only when that file is created |
 | `MXL_CLEANUP_ON_EXIT` | `false` | Remove only this domain on shutdown. It stays while another process writes a flow in it (rolling update) |
 | `NMOS_REGISTRY_ADDRESS` | empty | Registration API host. Empty disables registration |
@@ -76,7 +76,7 @@ Precedence is environment, then the JSON file (`--config`, else `PLAYER_CONFIG`,
 | --- | --- |
 | 0 | Clean stop (SIGINT) |
 | 75 | The web or NMOS port could not be bound, or the MXL domain could not be opened |
-| 78 | Invalid configuration, including a bad address, `NMOS_DNS_SD=true`, or a `domain_def.json` without an id |
+| 78 | Invalid configuration, including a bad address, `NMOS_DNS_SD=true`, a `domain_def.json` without an id, or with another id than `MXL_OUTPUT_DOMAIN_ID` |
 | 143 | SIGTERM after cleanup, or cleanup that exceeded `SHUTDOWN_TIMEOUT_S` |
 
 ## API
@@ -109,7 +109,11 @@ The web UI (tabs Outputs, Source, Burn-ins, Library, Patterns, Playlists, NMOS, 
 
 Widgets: operator screens can frame one output's transport. `GET /widgets` lists them as `[{id, title, params, min_size, version}]` (`params` is a JSON schema of the query). `GET /widget/transport?output=<n>` (1 is Out 1; `min_size` 420×160) shows the output's label, format, state and what it plays, with Play/Pause/Stop, Restart, Step, Loop and the position (click to seek a video). The page uses the player's own API and posts `widget-ready` and `widget-size` to its parent. Only the pages that `WIDGET_FRAME_ANCESTORS` names may frame it; for example `'self' https://screens.example.com`. `cd web && PLAYER_API=http://<player>:8130 npm run dev` runs it against a running player.
 
-`/readyz` is 200 when the process is serving, every output flow is in the MXL domain and, if a registry is configured, the registry has accepted this node once since the start. Otherwise it is 503 and the body has a `reason`. The body is JSON: `{"status": "ok", "nmos_registered": true, "timing_trusted": true}`. A registry that is lost later does not change the code, only `nmos_registered` (also a metric).
+`master_enable: false` of a sender (IS-05, `master_video` and so on in the API, or the NMOS tab) stops writing its flow and removes it from the MXL domain. `true` brings back the same flow id. The other senders and the preview go on, the NMOS resources stay, and the state is kept over a restart.
+
+`/livez` is 200 while the process works. It is 503 when the writer thread of an output has not moved for 10 s; the body and the log name it.
+
+`/readyz` is 200 when the process is serving, the flow of every sender that is on is in the MXL domain and, if a registry is configured, the registry has accepted this node once since the start. Otherwise it is 503 and the body has a `reason`. The body is JSON: `{"status": "ok", "nmos_registered": true, "timing_trusted": true}`. A registry that is lost later does not change the code, only `nmos_registered` (also a metric).
 
 An upload is refused with 413 when it has more bytes than announced, 400 when it is not complete, and 507 when the library volume is full.
 
@@ -119,7 +123,7 @@ An upload is refused with 413 when it has more bytes than announced, 400 when it
 
 ## Metrics
 
-All names start with `mxl_test_player_`. Per output: `output_state` (0 stop, 1 play, 2 pause), `grains_written_total`, `underruns_total`, `loops_total`, `decode_ahead_frames`, `stream_missed_total`, `ram_clip_bytes`, `source_info`. For the process: `ram_budget_used_bytes`, `conversion_jobs`, `conversion_duration_seconds` (histogram, since the start), `library_items`, `library_bytes`, `upload_bytes_total` (received since the start), `nmos_registered`, `timing_trusted`, `build_info`.
+All names start with `mxl_test_player_`. Per output: `output_state` (0 stop, 1 play, 2 pause), `grains_written_total`, `underruns_total`, `loops_total`, `decode_ahead_frames`, `stream_missed_total`, `ram_clip_bytes`, `source_info`, `sender_enabled` (0 or 1; labels `output` and `sender`: `video`, `audio`, `data`, `key`). For the process: `ram_budget_used_bytes`, `conversion_jobs`, `conversion_duration_seconds` (histogram, since the start), `library_items`, `library_bytes`, `upload_bytes_total` (received since the start), `nmos_registered`, `timing_trusted`, `build_info`.
 
 ## Tests
 
@@ -130,8 +134,11 @@ python3 tests/integration/play_loop.py
 python3 tests/integration/keying.py [--shots DIR]
 python3 tests/integration/flows.py
 python3 tests/integration/contract.py
+python3 tests/integration/senders.py
 ```
 
 `keying.py` reads the MXL grains back with `build/player_grain_dump <domain> <flow id> <index|-N> <file>` (a lab tool built with the tests) and checks the alpha and key values.
+
+`THIRD_PARTY_LICENSES.md` lists what the image ships besides the player's own code. `tools/third_party_licenses.py <image>` writes it.
 
 `docs/contract-conformance.md` lists the requirements of the media function contract and how the player meets them. See `IMPLEMENTATION_PLAN.md` for the G1–G14 audit and `deploy/` for Compose, Kubernetes and Grafana.

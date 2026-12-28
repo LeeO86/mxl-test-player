@@ -401,7 +401,8 @@ is kept (configurable retention) so changing the platform format later is possib
   of name to string array) is added to the node and the device.
 - Senders write into the player's own domain only. `domain_def.json` and
   `options.json` are written when the directory is created and are not rewritten
-  on later starts. A different id already in `domain_def.json` is logged
+  on later starts. When `MXL_OUTPUT_DOMAIN_ID` is set and `domain_def.json` already has another
+  id, the start ends with 78 and nothing is written there. Without that setting the other id is logged
   (`domain_id_mismatch`) and kept, not overwritten; NMOS announces that id. The player then
   writes its flows there, but runs no MXL clean-up at start and does not remove the directory
   at stop, nor when another domain is inside it.
@@ -411,8 +412,11 @@ is kept (configurable retention) so changing the platform format later is possib
   `master_enable` and `activate_immediate` starts or stops that flow; without an activation it
   is only staged. A PATCH that cannot be applied (another flow or domain id, a wrong type, an
   unknown property) gets 400 and a scheduled activation 501, and nothing of it is taken.
-  `master_enable: false` stops writing. The active enable flags are restored
-  from the state file after a restart.
+  `master_enable: false` stops writing and releases the MXL writer, which removes the flow from
+  the domain; `true` makes the flow again with the same id. Both run beside the writer thread, so the
+  other flows of the output have no gap. The IS-04 resources stay, with `subscription.active` false.
+  A flow whose sender is off is not missing for `/readyz` and is not made again. The active enable
+  flags are restored from the state file before the outputs start.
 - Active IS-05 transport parameters are `mxl_domain_id` and `mxl_flow_id`.
 - A format change of an output mints new flow IDs and updates IS-04 Flows and the
   senders' active params; source changes (pattern ↔ file) do **not** change flows.
@@ -468,8 +472,9 @@ is kept (configurable retention) so changing the platform format later is possib
   fields plus operator state (outputs, presets, playlists). There are no secrets.
   `POST /api/v1/config/import` restores that operator state. It does not change
   ports, the registry, or the seed.
-- `/livez` is 200 while the process is running. `/readyz` is 200 when the
-  process is serving, every output flow is in the domain and, if `NMOS_REGISTRY_ADDRESS` is
+- `/livez` is 200 while the process works, and 503 when the writer thread of an output has not moved for
+  10 s (body and log name it). `/readyz` is 200 when the
+  process is serving, the flow of every sender that is on is in the domain and, if `NMOS_REGISTRY_ADDRESS` is
   set, the Registration API has accepted this node at least once since the start. Otherwise it is
   503 with a `reason`. A registry that is lost later does not change the code; the body has
   `"nmos_registered": false` and the metric `nmos_registered` is 0. `timing_trusted` is false when
@@ -517,7 +522,7 @@ Configuration (env > file > default; invalid exits 78):
 | `PLAYER_CONVERT_THREADS` | 2 (1.3.2; ffmpeg runs at nice 10) |
 | `PLAYER_RAM_CLIP_MAX_S` / `PLAYER_RAM_BUDGET_MB` | 20 / 4096 |
 | `PLAYER_PREROLL_FRAMES` | 25 |
-| `CONFIG_DIR` | `/config` (state, presets and playlists live here) |
+| `CONFIG_DIR` | `/config` (state, presets and playlists live here). Second name: `STATE_DIR` |
 | `PLAYER_CONFIG` | `<CONFIG_DIR>/player.json` (alias; `--config` wins) |
 | `PLAYER_STATE` | `<CONFIG_DIR>/state.json` (alias of the state file path) |
 | `MXL_DOMAIN_SCAN_PATH` | `/Volumes/mxl` (parent of the default output domain; this player has no input flows to scan) |
@@ -543,7 +548,7 @@ output domain (not while another process writes a flow in it), then exits 143. T
 Operator state is only under `CONFIG_DIR`. Nothing secret is logged or exported.
 
 Metrics (prefix `mxl_test_player_`): `output_state`, `grains_written_total`,
-`underruns_total`, `loops_total`, `source_info` (info gauge), `decode_ahead_frames`,
+`underruns_total`, `loops_total`, `source_info` (info gauge), `sender_enabled` (by output and sender), `decode_ahead_frames`,
 `stream_missed_total` (1.3.3, grains of a streamed video whose frame was not decoded in time),
 `ram_clip_bytes`, `ram_budget_used_bytes` (1.3.0, the process-wide budget), `conversion_jobs` (by state), `conversion_duration_seconds`
 (histogram), `library_items`, `library_bytes`, `upload_bytes_total`.

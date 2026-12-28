@@ -1,8 +1,8 @@
 # Conformance with the media function contract
 
-State: version 1.4.0, contract version 1.0 (27 December 2026). "Lab" means checked by hand with this code. `flows.py`, `contract.py`, `lifecycle.py` and `slow_ui.py` are in `tests/integration/` and run in CI. Requirements for the platform (PLT) are not listed.
+State: 1.4.0 and the changes under `[Unreleased]` in the CHANGELOG, contract version 1.0 (27 December 2026). "Lab" means checked by hand with this code. `flows.py`, `contract.py`, `senders.py`, `lifecycle.py` and `slow_ui.py` are in `tests/integration/` and run in CI. Requirements for the platform (PLT) are not listed.
 
-Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-1, HLT-5, STA-4, STA-12, EXP-3, RES-5, RES-6, REL-4, REL-8, REL-9.
+Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-5, STA-4, STA-12, EXP-3, RES-5, RES-6, REL-8, REL-9.
 
 ## Conformance
 
@@ -22,7 +22,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-1, HLT-5, STA-4, STA-12, E
 | CFG-3 | met | Only the documented names are read |
 | CFG-4 | met | Lab: `NMOS_DNS_SD=true` exits 78 with a message |
 | CFG-5 | met | README "Settings"; every change of a setting needs a restart |
-| CFG-6 | met | The names of Annex A that apply. `CONFIG_DIR` is the older name of the state directory |
+| CFG-6 | met | The names of Annex A that apply. `CONFIG_DIR` is the older name of the state directory, `STATE_DIR` works too |
 | CFG-7 | not applicable | No secrets |
 | CFG-8 | met | Only the registry is contacted; proxy variables are not read |
 | CFG-9 | met | Ports, addresses, label and seed come only from the settings; `App::Impl::apply_state()` restores none of them |
@@ -34,7 +34,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-1, HLT-5, STA-4, STA-12, E
 | MXL-1 | not applicable | No inputs. The setting is only the parent of the default output domain |
 | MXL-2 | met | `ensure_output_domain()`; unit test |
 | MXL-3 | met | Error `domain_id_mismatch`, file unchanged; unit test |
-| MXL-4 | gap | A directory with another domain id is logged, but the flows are still written there (and announced with that id). It is not cleaned up and not removed: `tests/integration/contract.py` |
+| MXL-4 | gap | With `MXL_OUTPUT_DOMAIN_ID` set, another id in the directory ends the start with 78 and nothing is written: `senders.py`, unit test. Without it the id is logged and the flows are still written there (and announced with that id). The directory is then not cleaned up and not removed: `tests/integration/contract.py` |
 | MXL-5 | met | The files are written only when missing; lab: same files after a restart |
 | MXL-6 | met | No `hostIPC` in the example; lab: containers with only the MXL root |
 | MXL-18 | met | `MxlSession::open()`: only with the own domain id |
@@ -73,7 +73,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-1, HLT-5, STA-4, STA-12, E
 | NMOS-7 | met | On node and device: `lifecycle.py`, lab |
 | NMOS-8 | met | On flows and senders: `contract.py` |
 | NMOS-9 | met | `<output label> Video`, `Audio`, `Data`, `Key`; SPECIFICATION |
-| NMOS-10 | met | The default labels are Out 1, Out 2, …. Two outputs with the same label set by the user also share the group hint |
+| NMOS-10 | met | The default labels are Out 1, Out 2, …. Two outputs with the same label set by the user also share the group hint: warning in the log and the UI |
 | NMOS-11 | met | `NmosNode::update()` wakes the registration; the UI has no warning (SHOULD) |
 | NMOS-12 | met | `PLAYER_OUTPUTS` and the format settings |
 | NMOS-13 | met | `src/config.cpp`; unit test |
@@ -84,7 +84,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-1, HLT-5, STA-4, STA-12, E
 | NMOS-18 | not applicable | No public URLs |
 | NMOS-19 | met | `contract.py`: after a format change |
 | NMOS-20 | met | Device control in `nmos_device_json()`. No receivers |
-| NMOS-21 | not applicable | No receivers. For a sender, false stops writing and true goes on: `contract.py` |
+| NMOS-21 | not applicable | No receivers. For a sender, false removes the flow from the domain and true brings the same flow back (BCP-007-03): `senders.py` |
 | NMOS-22 | met | `contract.py`: IS-04, IS-05 and the registry agree after an activation and after a format change |
 | NMOS-23 | not applicable | No receivers |
 | NMOS-24 | not applicable | No receivers. The sender enables are kept in the state |
@@ -109,7 +109,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-1, HLT-5, STA-4, STA-12, E
 
 | Requirement | Status | Evidence or reason |
 | --- | --- | --- |
-| HLT-1 | gap | It never depends on an outside system, but it does not look at the media threads either |
+| HLT-1 | met | 503 when the writer thread of an output has not moved for 10 s, never because of an outside system: `senders.py` |
 | HLT-2 | met | `contract.py`, `lifecycle.py` |
 | HLT-3 | met | No inputs |
 | HLT-4 | met | `tests/integration/slow_ui.py`; unit test and lab with 1200 idle connections and 1024 file descriptors. The web and the NMOS port each have their own limit of 128 |
@@ -131,7 +131,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-1, HLT-5, STA-4, STA-12, E
 
 | Requirement | Status | Evidence or reason |
 | --- | --- | --- |
-| STA-1 | met | `CONFIG_DIR` |
+| STA-1 | met | `CONFIG_DIR`, second name `STATE_DIR` |
 | STA-2 | met | `CONFIG_DIR` and `PLAYER_LIBRARY_DIR` |
 | STA-3 | met | README "State" |
 | STA-4 | gap | Label, format, key mode, ANC and timecode source changed in the UI are saved but not restored; the settings win (README "State") |
@@ -277,12 +277,12 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-1, HLT-5, STA-4, STA-12, E
 
 | Requirement | Status | Evidence or reason |
 | --- | --- | --- |
-| REL-1 | met | `container.yaml` refuses to replace a published version. `X.Y` and `X` move by design |
+| REL-1 | met | `container.yaml` refuses to replace a published version; only the full version is published |
 | REL-2 | met | The body of `/readyz` changed from text to JSON; the codes are the same |
 | REL-3 | met | `container.yaml`; `.version` comes from the metadata action |
-| REL-4 | gap | The image build runs the unit tests; the integration tests run in `ci.yml` and do not block a tag |
+| REL-4 | met | `container.yaml` runs `ci.yml` (unit and integration tests) for a tag before the image. Not yet run on a real tag |
 | REL-5 | met | `lifecycle.py`; the ids after a restart by unit test (same seed) and lab |
-| REL-6 | met | README, CHANGELOG, LICENSE, `assets/fonts/LICENSE`, `deploy/` |
+| REL-6 | met | README, CHANGELOG, LICENSE, `assets/fonts/LICENSE`, `THIRD_PARTY_LICENSES.md`, `deploy/` |
 | REL-7 | met | Searched in this round; old CHANGELOG entries name the CPU of the test host |
 | REL-8 | gap | The notes come from the CHANGELOG; the list for the platform is not a fixed part of it |
 | REL-9 | gap | A matter of the release process, not of this repository |
