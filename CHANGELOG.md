@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 1.5.0 (2026-12-29)
+
 ### Changes to know before the update
 
 - **A sender that is switched off (IS-05 `master_enable: false`, or the NMOS tab) now removes its flow from the MXL domain.** Before, only the writing stopped: the flow stayed on the disk with its last picture, and a reader took it for a flow that stands still. Switched on again, the flow has the same id and its first grain within a fraction of a second (about 0.1 s at 1080p50, 0.6 s at 2160p50), also when it was off for only a moment. The other senders, the preview and the output itself go on. The sender, flow and source stay in NMOS. **Senders that are off in a saved state are off after the update too, and their flows are then not in the domain.**
