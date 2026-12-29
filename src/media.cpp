@@ -396,13 +396,17 @@ bool Library::reconvert(const std::string& id, const nlohmann::json& options, co
     return false;
 }
 
-bool Library::remove(const std::string& id, std::string& error) {
+bool Library::remove(const std::string& id, std::string& error, const std::function<std::string()>& refuse) {
     std::lock_guard lock(mu_);
     for (auto it = items_.begin(); it != items_.end(); ++it) {
         if (it->id != id) continue;
         if (it->in_use) {
             error = "item is in use";
             return false;
+        }
+        if (refuse) {
+            error = refuse();
+            if (!error.empty()) return false;
         }
         std::error_code ec;
         // item.json first: a folder that is not removed completely is not restored at the next start.

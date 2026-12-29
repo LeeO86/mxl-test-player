@@ -69,7 +69,9 @@ public:
     LibraryItem ingest_file(const std::string& path, const std::string& name, const nlohmann::json& options, const VideoFormat& format);
 
     bool reconvert(const std::string& id, const nlohmann::json& options, const VideoFormat& format, std::string& error);
-    bool remove(const std::string& id, std::string& error);
+    // `refuse` runs in the same step as the removal: no other change of the library comes between. A
+    // text it returns is the reason why the item stays.
+    bool remove(const std::string& id, std::string& error, const std::function<std::string()>& refuse = {});
     bool update_meta(const std::string& id, const std::string& name, const std::vector<std::string>& tags, std::string& error);
     void mark_used(const std::string& id, bool used);
     void purge_uploads();

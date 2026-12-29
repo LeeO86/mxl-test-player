@@ -188,9 +188,13 @@ def nmos():
     ):
         code = patch(body)[0]
         expect(code == wanted and writes(), f"PATCH with {name}: {code}, nothing changed")
-    auto = {"transport_params": [{"mxl_domain_id": "auto", "mxl_flow_id": "auto"}], "activation": now}
-    code, body = patch(auto)
-    expect(code == 200 and body["transport_params"][0]["mxl_flow_id"] == out["video_flow_id"], "PATCH with auto")
+    own = http("GET", active, port=NMOS)[1]["transport_params"]
+    for value, enable in ((None, False), (None, True), ("auto", False), ("auto", True)):
+        ids = [{"mxl_domain_id": value, "mxl_flow_id": value}]
+        code, body = patch({"master_enable": enable, "transport_params": ids, "activation": now})
+        state = http("GET", active, port=NMOS)[1]
+        expect(code == 200 and body["transport_params"] == own and (state["master_enable"], state["transport_params"]) == (enable, own),
+               f"PATCH with {json.dumps(value)}, master_enable {enable}: the own ids")
     code, body = patch({"master_enable": False})
     expect(code == 200 and body["master_enable"] is False and writes() and http("GET", active, port=NMOS)[1]["master_enable"], "staged only: active stays")
     patch({"activation": now})
@@ -212,6 +216,9 @@ def nmos():
 def state(work):
     before = http("GET", "/api/v1/config/export")[1]["state"]
     for name, doc in (("a number", 5), ("a list", []), ("nothing known", {"a": 1}), ("a wrong type", {"outputs": [{"transport": 5}]}),
+                      ("a wrong type in the settings", {"outputs": [{"loop": False, "key_mode": 1}]}),
+                      ("an unknown key mode", {"outputs": [{"loop": False, "key_mode": "fillkey"}]}),
+                      ("an unknown timecode source", {"outputs": [{"loop": False, "tc_source": "gps"}]}),
                       ("a preset with a number as id", {"presets": [{"id": 5}]})):
         code = http("POST", "/api/v1/config/import", doc)[0]
         expect(code == 400 and http("GET", "/api/v1/config/export")[1]["state"] == before, f"import of {name} refused: {code}")

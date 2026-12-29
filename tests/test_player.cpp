@@ -458,7 +458,10 @@ TEST_CASE("the library loses no item: a bad index entry, a stale or broken index
     {
         Library library(cfg);
         std::string err;
-        REQUIRE(library.remove(ids[3], err));
+        CHECK_FALSE(library.remove(ids[3], err, [] { return std::string("on air"); }));
+        CHECK(err == "on air");
+        CHECK(library.exists(ids[3]));
+        REQUIRE(library.remove(ids[3], err, [] { return std::string(); }));
     }
     {
         Library library(cfg);

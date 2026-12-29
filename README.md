@@ -101,7 +101,7 @@ Precedence is environment, then the JSON file (`--config`, else `PLAYER_CONFIG`,
 
 Fire a clip with `PUT /api/v1/outputs/{id}/source` (`{"type": "video", "item_id": "<id>"}`, or `still`, `pattern`, `playlist`) and `POST /api/v1/outputs/{id}/transport` (`{"action": "restart"}`). An animated GIF or APNG (`sprite` item) plays the same way, as a loop with its alpha (`v210a` or `fill_key`); in a playlist set through the API its entry needs `frames` = the item's `clip_frames` for the output's format. It is converted per format into raw frames: about 8 MB of library disk per GIF frame and format at 1080 lines (33 MB at 2160). The `transparent` pattern is black at alpha 0, for a keyed output of burn-ins only. An output that feeds a keyer with graphics should set `idle_key: transparent` (patterns, videos and stop carry the idle key; an item with alpha that is not ready is transparent).
 
-`GET /api/v1/config/export` is one JSON document (`version`, informational `deployment`, and `state`). There are no secrets to omit. `POST /api/v1/config/import` restores outputs, presets and playlists. It does not change ports, the registry or the seed. `GET /api/v1/config` remains the live view.
+`GET /api/v1/config/export` is one JSON document (`version`, informational `deployment`, and `state`). There are no secrets to omit. `POST /api/v1/config/import` restores outputs, presets and playlists, as a restart does. It does not change ports, the registry or the seed. `GET /api/v1/config` remains the live view.
 
 `GET /api/v1/config` also lists every setting with its effective value and origin (`environment`, `file`, `argument` for `--config`, `default`). `GET /api/v1/info` has the version and the MXL revision.
 
@@ -115,11 +115,13 @@ Widgets: operator screens can frame one output's transport. `GET /widgets` lists
 
 `/readyz` is 200 when the process is serving, the flow of every sender that is on is in the MXL domain and, if a registry is configured, the registry has accepted this node once since the start. Otherwise it is 503 and the body has a `reason`. The body is JSON: `{"status": "ok", "nmos_registered": true, "timing_trusted": true}`. A registry that is lost later does not change the code, only `nmos_registered` (also a metric).
 
+`DELETE /api/v1/library/{id}` answers 409 while the item is on air: an output plays or holds it, has it in its playlist, or shows it as a moving box.
+
 An upload is refused with 413 when it has more bytes than announced, 400 when it is not complete, and 507 when the library volume is full.
 
 ## State
 
-`$CONFIG_DIR/state.json` holds per output the source, transport, loop, burn-ins and sender enables, and all presets and playlists. `$CONFIG_DIR/nmos_seed` exists only without `NMOS_SEED`. The files are written whole or not at all, also on a full volume. A state file that cannot be read is kept as `state.json.invalid` and the player starts without it. An import replaces what the document contains; a wrong document is refused as a whole (400). Label, format, audio channels, key mode, ANC and timecode source set in the UI are written to the file but come from the settings after a restart.
+`$CONFIG_DIR/state.json` holds per output the source, transport, burn-ins, sender enables and output settings (key mode, ANC, timecode source, drop frame, `atc`, loop, pause audio, idle key), and all presets and playlists. After a restart all of it comes back: an output that played goes on playing from the start of its clip, a paused or stopped one stays so, and a sender that is off stays off. `$CONFIG_DIR/nmos_seed` exists only without `NMOS_SEED`. The files are written whole or not at all, also on a full volume. A state file that cannot be read is kept as `state.json.invalid` and the player starts without it. An import replaces what the document contains; a wrong document is refused as a whole (400). Label, format and audio channels always come from the settings: a change in the UI lasts until the restart. For the other output settings the state wins over `outputs` in the configuration file; to use the file again, delete `state.json` while the player is stopped.
 
 ## Metrics
 
@@ -135,6 +137,7 @@ python3 tests/integration/keying.py [--shots DIR]
 python3 tests/integration/flows.py
 python3 tests/integration/contract.py
 python3 tests/integration/senders.py
+python3 tests/integration/restart.py
 ```
 
 `keying.py` reads the MXL grains back with `build/player_grain_dump <domain> <flow id> <index|-N> <file>` (a lab tool built with the tests) and checks the alpha and key values.

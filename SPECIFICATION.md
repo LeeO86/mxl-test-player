@@ -328,8 +328,10 @@ is kept (configurable retention) so changing the platform format later is possib
   RAM clip mode, frame-accurate to the nearest mezzanine frame).
 - **Playlists**: ordered items with per-entry loop count (1..n or infinite for the
   last), cut transitions in v1; next item preloaded so the cut is frame-accurate.
-- **Start on boot**: each output remembers its source and transport state and
-  resumes after restart (state file under `/config`).
+- **Start on boot**: each output remembers its source, transport state, burn-ins, sender enables
+  and output settings (key mode, ANC, timecode source, drop frame, `atc`, loop, pause audio, idle
+  key) and resumes after a restart (state file under `/config`): one that played goes on playing from
+  the start of its clip. The label, the format and the audio channels come from the settings.
 - **Gapless loop**: the next loop starts on the grain directly after the last frame;
   decode-ahead keeps at least `PLAYER_PREROLL_FRAMES` (default 25) ready.
 
@@ -417,7 +419,8 @@ is kept (configurable retention) so changing the platform format later is possib
   other flows of the output have no gap. The IS-04 resources stay, with `subscription.active` false.
   A flow whose sender is off is not missing for `/readyz` and is not made again. The active enable
   flags are restored from the state file before the outputs start.
-- Active IS-05 transport parameters are `mxl_domain_id` and `mxl_flow_id`.
+- Active IS-05 transport parameters are `mxl_domain_id` and `mxl_flow_id`. `"auto"` and `null`
+  in a PATCH are the sender's own ids.
 - A format change of an output mints new flow IDs and updates IS-04 Flows and the
   senders' active params; source changes (pattern ↔ file) do **not** change flows.
 - Sender and Source ids depend only on the seed, the output and the role
@@ -449,7 +452,8 @@ is kept (configurable retention) so changing the platform format later is possib
   source, transport buttons, loop toggle, progress bar and remaining time, audio
   meters (WebSocket), burn-in toggles, source picker (patterns, library, playlists).
 - **Library**: upload, conversion queue with progress, item list with thumbnails,
-  metadata, tags, filter/search, re-convert, delete (refused while in use).
+  metadata, tags, filter/search, re-convert, delete (409 while an output plays or holds the item, has it
+  in its playlist or shows it as a moving box).
 - **Patterns**: presets editor (video pattern + audio signal set + parameters).
 - **Burn-ins** panel per output (on the output card): toggles for the standard
   burn-ins, a list of text layers with inline editing, and the moving box controls
@@ -470,7 +474,8 @@ is kept (configurable retention) so changing the platform format later is possib
   newest grain; `/api/v1/nmos` with label, device id, address and registration state.
 - `GET /api/v1/config/export` returns version 1 JSON: informational deployment
   fields plus operator state (outputs, presets, playlists). There are no secrets.
-  `POST /api/v1/config/import` restores that operator state. It does not change
+  `POST /api/v1/config/import` restores that operator state; one with a wrong type or an unknown word
+  (key mode, timecode source and type, pause audio, idle key) is refused whole with 400. It does not change
   ports, the registry, or the seed.
 - `/livez` is 200 while the process works, and 503 when the writer thread of an output has not moved for
   10 s (body and log name it). The writer never reads the library volume, so a volume that hangs does

@@ -36,3 +36,4 @@ jobs:
           python3 tests/integration/flows.py
           python3 tests/integration/contract.py
           python3 tests/integration/senders.py
+          python3 tests/integration/restart.py

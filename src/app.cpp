@@ -137,6 +137,7 @@ struct App::Impl {
     explicit Impl(Config c)
         : cfg(std::move(c)), library(cfg) {}
 
+    json outputs_state() const;
     void save_state();
     void load_state();
     void apply_state(const json& j, const std::string& client);
@@ -153,34 +154,47 @@ Output* App::Impl::out(int index) {
     return outputs[static_cast<std::size_t>(index)].get();
 }
 
-void App::Impl::save_state() {
-    std::lock_guard state_lock(state_mu);
+// The output settings that come back after a restart. Not among them: the format, the audio
+// channels and the label, because the deployment sets those.
+static const char* const kRestored[] = {"key_mode", "anc", "tc_source", "drop_frame", "atc", "loop", "pause_audio", "idle_key"};
+
+// Per output what the state file and the export hold.
+json App::Impl::outputs_state() const {
     json arr = json::array();
     for (const auto& o : outputs) {
-        auto st = o->status();
-        arr.push_back(json{{"source", st["source"]},
-                           {"transport", st["transport"]},
-                           {"loop", st["loop"]},
-                           {"burnin", st["burnin"]},
-                           {"label", st["label"]},
-                           {"format", st["format"]},
-                           {"key_mode", st["key_mode"]},
-                           {"anc", st["anc"]},
-                           {"tc_source", st["tc_source"]},
-                           {"master_video", st.value("master_video", true)},
-                           {"master_audio", st.value("master_audio", true)},
-                           {"master_data", st.value("master_data", true)},
-                           {"master_key", st.value("master_key", true)}});
+        const auto st = o->status();
+        json e;
+        for (const char* key : {"source", "transport", "burnin", "label", "format", "master_video", "master_audio", "master_data", "master_key"}) e[key] = st.at(key);
+        for (const char* key : kRestored) e[key] = st.at(key);
+        arr.push_back(std::move(e));
     }
+    return arr;
+}
+
+void App::Impl::save_state() {
+    std::lock_guard state_lock(state_mu);
     std::error_code ec;
     fs::create_directories(fs::path(cfg.state_path).parent_path(), ec);
-    const auto error = write_file_atomic(cfg.state_path, json{{"outputs", arr}, {"presets", presets}, {"playlists", playlists}}.dump(2));
+    const auto error = write_file_atomic(cfg.state_path, json{{"outputs", outputs_state()}, {"presets", presets}, {"playlists", playlists}}.dump(2));
     if (error != state_error && !error.empty()) log_error("state: " + error + "; the last saved state stays");  // once, not at every change
     state_error = error;
 }
 
 // Presets and playlists are looked up by their id: one that is no text would make every lookup fail.
 static bool has_bad_id(const json& entry) { return entry.contains("id") && !entry.at("id").is_string(); }
+
+// An import with a word the player does not know is refused. (A PATCH takes the default for it.)
+static void check_words(const json& state) {
+    static const std::map<std::string, std::vector<std::string>> known{{"key_mode", {"off", "fill_key", "v210a"}},
+                                                                       {"tc_source", {"tai", "utc", "local", "media", "free"}},
+                                                                       {"atc", {"ltc", "vitc1", "vitc2", "ATC_LTC", "ATC_VITC1", "ATC_VITC2"}},
+                                                                       {"pause_audio", {"silence", "hold", "hold_tone"}},
+                                                                       {"idle_key", {"opaque", "transparent"}}};
+    for (const auto& o : state.value("outputs", json::array()))
+        for (const auto& [key, words] : known)
+            if (o.contains(key) && std::find(words.begin(), words.end(), o.at(key).get<std::string>()) == words.end())
+                throw Error("unknown " + key + ": " + o.at(key).get<std::string>());
+}
 
 // Throws when a value has the wrong type, before anything of it is used.
 static void check_state(const json& j) {
@@ -196,7 +210,9 @@ static void check_state(const json& j) {
         if (o.contains("burnin")) burnin_from_json(o.at("burnin"));
         if (o.contains("source")) source_from_json(o.at("source"));
         if (o.contains("transport")) (void)o.at("transport").get<std::string>();
-        for (const char* key : {"master_video", "master_audio", "master_data", "master_key"})
+        for (const char* key : {"key_mode", "tc_source", "atc", "pause_audio", "idle_key"})
+            if (o.contains(key)) (void)o.at(key).get<std::string>();
+        for (const char* key : {"anc", "drop_frame", "loop", "master_video", "master_audio", "master_data", "master_key"})
             if (o.contains(key)) (void)o.at(key).get<bool>();
     }
 }
@@ -230,6 +246,12 @@ void App::Impl::apply_state(const json& state, const std::string& client) {
     int i = 0;
     for (const auto& o : j["outputs"]) {
         if (i >= static_cast<int>(outputs.size())) break;
+        // Only what differs: a key mode set again would open the flows again.
+        const auto st = outputs[i]->status();
+        json settings = json::object();
+        for (const char* key : kRestored)
+            if (o.contains(key) && o.at(key) != st.at(key)) settings[key] = o.at(key);
+        if (!settings.empty()) outputs[i]->patch(settings, client);
         if (o.contains("burnin")) outputs[i]->set_burnin(burnin_from_json(o["burnin"]));
         if (o.contains("source")) outputs[i]->set_source(source_from_json(o["source"]));
         if (o.contains("transport")) outputs[i]->command(o["transport"].get<std::string>() == "pause" ? "pause" : o["transport"].get<std::string>() == "stop" ? "stop" : "play");
@@ -470,26 +492,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                             {"nmos_label", cfg.nmos_label},
                             {"nmos_seed", cfg.nmos_seed},
                             {"nmos_host_address", cfg.nmos_host_address}}},
-                      {"state", json{{"outputs", [&] {
-                                          json arr = json::array();
-                                          for (const auto& o : outputs) {
-                                              auto st = o->status();
-                                              arr.push_back(json{{"source", st["source"]},
-                                                                  {"transport", st["transport"]},
-                                                                  {"loop", st["loop"]},
-                                                                  {"burnin", st["burnin"]},
-                                                                  {"label", st["label"]},
-                                                                  {"format", st["format"]},
-                                                                  {"key_mode", st["key_mode"]},
-                                                                  {"anc", st["anc"]},
-                                                                  {"tc_source", st["tc_source"]},
-                                                                  {"master_video", st["master_video"]},
-                                                                  {"master_audio", st["master_audio"]},
-                                                                  {"master_data", st["master_data"]},
-                                                                  {"master_key", st["master_key"]}});
-                                          }
-                                          return arr;
-                                      }()},
+                      {"state", json{{"outputs", outputs_state()},
                                       {"presets", presets},
                                       {"playlists", playlists}}}});
             return;
@@ -498,6 +501,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             auto doc = body_json();
             json state = doc.contains("state") ? doc.at("state") : doc;
             check_state(state);
+            check_words(state);
             for (const char* key : {"presets", "playlists"})
                 for (const auto& e : state.value(key, json::array()))
                     if (has_bad_id(e)) throw Error("an id in " + std::string(key) + " is not text");
@@ -677,8 +681,14 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                 return;
             }
             if (leaf.empty() && req.method == "DELETE") {
+                const auto on_air = [&]() -> std::string {
+                    std::string users;
+                    for (const auto& o : outputs)
+                        if (o->on_air(id)) users += (users.empty() ? "" : ", ") + o->status().value("label", "");
+                    return users.empty() ? "" : "the item is on air on " + users + ": play something else there first";
+                };
                 std::string err;
-                if (!library.remove(id, err)) {
+                if (!library.remove(id, err, on_air)) {
                     text(json{{"error", err}}, 409);
                     return;
                 }
