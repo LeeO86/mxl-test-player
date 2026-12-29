@@ -12,9 +12,11 @@
 namespace mtp {
 
 // Creates the output domain once. Does not overwrite an existing domain_def.json
-// or options.json. Returns the domain's id: an existing id that differs from
-// domain_id is logged and kept.
-std::string ensure_output_domain(const std::string& domain_dir, const std::string& domain_id, std::uint64_t history_duration_ns);
+// or options.json. Returns the domain's id. An existing id that differs from domain_id
+// is logged and kept, or with id_required (the id was configured) a ConfigError before
+// anything is written.
+std::string ensure_output_domain(const std::string& domain_dir, const std::string& domain_id, std::uint64_t history_duration_ns,
+                                 bool id_required = false);
 
 class MxlSession {
 public:
@@ -23,12 +25,12 @@ public:
     MxlSession(const MxlSession&) = delete;
     MxlSession& operator=(const MxlSession&) = delete;
 
-    void open(const std::string& domain_dir, const std::string& domain_id, std::uint64_t history_duration_ns);
+    void open(const std::string& domain_dir, const std::string& domain_id, std::uint64_t history_duration_ns, bool id_required = false);
     void close();
     // Keeps it while another process writes a flow in it.
     void remove_own_domain();
     // The domain has the player's own id: only then it is cleaned up at start and removed at stop.
-    bool own_domain() const { return domain_id_ == wanted_id_; }
+    bool own_domain() const { return same_uuid(domain_id_, wanted_id_); }
     // The domain directory was removed from outside: creates it again with the same id and options.
     void restore_domain();
     const std::string& domain_dir() const { return domain_; }

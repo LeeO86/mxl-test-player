@@ -1,5 +1,32 @@
 # Changelog
 
+## [Unreleased]
+
+### Changes to know before the update
+
+- **A sender that is switched off (IS-05 `master_enable: false`, or the NMOS tab) now removes its flow from the MXL domain.** Before, only the writing stopped: the flow stayed on the disk with its last picture, and a reader took it for a flow that stands still. Switched on again, the flow has the same id and its first grain within a fraction of a second (about 0.1 s at 1080p50, 0.6 s at 2160p50), also when it was off for only a moment. The other senders, the preview and the output itself go on. The sender, flow and source stay in NMOS. **Senders that are off in a saved state are off after the update too, and their flows are then not in the domain.**
+- **An output directory that belongs to someone else ends the start with exit code 78** when `MXL_OUTPUT_DOMAIN_ID` is set and `domain_def.json` there has another id. Nothing is written there. Capital letters in the id do not matter. Before, the player logged an error and wrote its flows into that domain. Without `MXL_OUTPUT_DOMAIN_ID` nothing changes.
+- **`/livez` answers 503 when the writer thread of an output has not moved for 10 s**, and names it in the body and the log. Only a restart helps then. A registry, a viewer or a library volume that does not answer never causes it.
+- **`STATE_DIR` is a second name for `CONFIG_DIR`.** It was ignored before and works now: check that it is not set to something else by accident. Both set to different values end the start with 78.
+- Yes/no settings take `true/false`, `1/0`, `yes/no` and `on/off` in any case (`True` was refused before). **In the config file only `true` and `false` without quotes are allowed.** Everything else ends the start with 78: `"true"`, `"false"`, `"yes"`, `"on"`, `1`, `0`, `null`, a list or an object. Before, these were ignored and the default was used.
+- **The licence label of the image is `MIT AND Apache-2.0 AND GPL-2.0-or-later`; it was `MIT`.** The image ships FFmpeg as Ubuntu builds it, under the GPL, and the player in it is linked with it. This was so in earlier images too; only the label was wrong. The source code of the player stays MIT. See "Licence" in the README.
+- A version tag publishes only the full version (`1.2.3`). The moving tags `1.2` and `1` are no longer updated.
+
+### Fixes
+
+- An import that switches senders on or off tells NMOS too.
+- A restart in the middle of the start no longer replaces the saved state with a half restored one.
+- Opening a removed flow again no longer interrupts the other flows of the output, also at 2160p50 with 1 s of history. Measured with two outputs and five switches of video and of audio: no grain lost on either output. One limit: when video is switched off and on within some milliseconds, the same output can lose grains in the first second after it (2160p50: 0 to 12, 1080p50: 0 or 1, mostly none).
+- A library volume that hangs no longer stops the output of an animation in a moving box: the box is loaded beside the writer and appears when it is there.
+
+### New
+
+- Metric `sender_enabled{output,sender}` (0 or 1). The Outputs tab shows "off by NMOS".
+- Log lines `sender_disabled` and `sender_enabled` with the output, the sender and the address of the client that switched it (IS-05, web API or import).
+- A warning in the log and in the Outputs tab when two outputs have the same label.
+- `THIRD_PARTY_LICENSES.md`, also in the image under `/usr/share/doc/mxl-test-player/` with the licence texts and the package versions.
+- An image for a version tag is built only after all unit and integration tests of that commit, also when the run is started by hand. It stops when the registry does not say clearly that the version is new. New test `tests/integration/senders.py` (CI).
+
 ## 1.4.0 (2026-12-28)
 
 This version corrects the audio timing and the A/V sync pattern, brings removed flows back by itself, and makes the health, NMOS and web interfaces stricter.

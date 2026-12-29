@@ -16,7 +16,15 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # A tag gets an image only after all unit and integration tests of its commit, also when the run is
+  # started by hand on the tag.
+  test:
+    if: startsWith(github.ref, 'refs/tags/')
+    uses: ./.github/workflows/ci.yml
+
   build-and-push:
+    needs: test
+    if: ${{ !cancelled() && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -27,10 +35,11 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Check a version tag
-        # The tag must be the version the binary reports and the one in the example that is attached to
+        # The tag must be vX.Y.Z, the version the binary reports and the one in the example that is attached to
         # the release, and the CHANGELOG must have its section ("## X.Y.Z (date)").
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::the tag $GITHUB_REF_NAME is not vX.Y.Z"; exit 1; }
           version="${GITHUB_REF_NAME#v}"
           cmake="$(sed -n 's/^project(mxl-test-player VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)"
           if [[ "$version" != "$cmake" ]]; then echo "::error file=CMakeLists.txt::tag v$version, but the version is $cmake"; exit 1; fi
@@ -49,11 +58,15 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Never replace a published version
-        if: startsWith(github.ref, 'refs/tags/v')
+        # Goes on only when the registry says that there is no such image; any other error stops here.
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
           image="${REGISTRY}/${IMAGE_NAME,,}:${GITHUB_REF_NAME#v}"
-          if docker buildx imagetools inspect "$image" >/dev/null 2>&1; then
+          if answer="$(docker buildx imagetools inspect "$image" 2>&1)"; then
             echo "::error::$image already exists; tag a new version instead"
+            exit 1
+          elif [[ "$answer" != *"$image: not found"* ]]; then
+            echo "::error::cannot tell if $image exists: $answer"
             exit 1
           fi
 
@@ -62,11 +75,9 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           # main and manual runs: nightly-dev (the one moving tag) and git-<sha7>.
-          # vX.Y.Z tags: X.Y.Z, X.Y and X. Those tags are never moved.
+          # vX.Y.Z tags: only X.Y.Z, which is never moved.
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
             type=raw,value=nightly-dev,enable=${{ !startsWith(github.ref, 'refs/tags/') }}
             type=sha,prefix=git-,format=short,enable=${{ !startsWith(github.ref, 'refs/tags/') }}
           flavor: |
@@ -76,7 +87,7 @@ jobs:
             org.opencontainers.image.description=MXL test and demo source
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.licenses=MIT AND Apache-2.0 AND GPL-2.0-or-later
             io.dmf.mxl.revision=218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7
 
       - id: build

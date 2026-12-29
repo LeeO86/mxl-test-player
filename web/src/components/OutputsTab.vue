@@ -13,6 +13,7 @@ import { live, selectOutput, setSource, sourceText } from "../store.js";
 const go = inject("go");
 
 const disabled = (o) => ["video", "audio", "data", "key"].filter((k) => o[`master_${k}`] === false && (k !== "data" || o.anc) && (k !== "key" || o.key_mode === "fill_key"));
+const sameLabel = (o) => live.outputs.some((other) => other.index !== o.index && other.label === o.label);
 
 function open(o, tab) {
   selectOutput(o.index);
@@ -52,7 +53,10 @@ async function preset(o, event) {
         <span>flow <code :title="o.video_flow_id">{{ shortId(o.video_flow_id) }}</code></span>
       </div>
       <div v-if="disabled(o).length" class="statusline">
-        <Pill :text="`sender off: ${disabled(o).join(', ')}`" kind="warn" />
+        <Pill :text="`off by NMOS: ${disabled(o).join(', ')}`" kind="warn" title="IS-05 master_enable is false: the flow is not in the MXL domain. Switch it on in the NMOS tab or with a controller" />
+      </div>
+      <div v-if="sameLabel(o)" class="statusline">
+        <Pill text="label used twice" kind="warn" title="Another output has the same label: they look the same in NMOS and in a multiviewer" />
       </div>
       <div class="quick">
         <select aria-label="Apply a preset" @change="preset(o, $event)">

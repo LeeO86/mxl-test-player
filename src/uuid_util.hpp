@@ -23,4 +23,7 @@ Uuid uuid_namespace_dns();
 
 Uuid uuid_from_seed(std::string_view seed);
 
+// Two ids as text are the same UUID: hex digits may be upper or lower case.
+bool same_uuid(std::string_view a, std::string_view b);
+
 }  // namespace mtp
