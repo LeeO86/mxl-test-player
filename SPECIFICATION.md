@@ -419,7 +419,8 @@ is kept (configurable retention) so changing the platform format later is possib
   other flows of the output have no gap. The IS-04 resources stay, with `subscription.active` false.
   A flow whose sender is off is not missing for `/readyz` and is not made again. The active enable
   flags are restored from the state file before the outputs start.
-- Active IS-05 transport parameters are `mxl_domain_id` and `mxl_flow_id`.
+- Active IS-05 transport parameters are `mxl_domain_id` and `mxl_flow_id`. `"auto"` and `null`
+  in a PATCH are the sender's own ids.
 - A format change of an output mints new flow IDs and updates IS-04 Flows and the
   senders' active params; source changes (pattern ↔ file) do **not** change flows.
 - Sender and Source ids depend only on the seed, the output and the role

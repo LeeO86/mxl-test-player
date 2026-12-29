@@ -17,6 +17,7 @@
 
 ### Fixes
 
+- An IS-05 PATCH with `null` for `mxl_domain_id` or `mxl_flow_id` on a sender now means its own domain and flow, like `auto` (BCP-007-03). Before, it got 400, so a sender could not be switched off that way.
 - An import that switches senders on or off tells NMOS too.
 - A restart in the middle of the start no longer replaces the saved state with a half restored one.
 - Opening a removed flow again no longer interrupts the other flows of the output, also at 2160p50 with 1 s of history. Measured with two outputs and five switches of video and of audio: no grain lost on either output. One limit: when video is switched off and on within some milliseconds, the same output can lose grains in the first second after it (2160p50: 0 to 12, 1080p50: 0 or 1, mostly none).

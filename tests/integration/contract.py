@@ -188,9 +188,13 @@ def nmos():
     ):
         code = patch(body)[0]
         expect(code == wanted and writes(), f"PATCH with {name}: {code}, nothing changed")
-    auto = {"transport_params": [{"mxl_domain_id": "auto", "mxl_flow_id": "auto"}], "activation": now}
-    code, body = patch(auto)
-    expect(code == 200 and body["transport_params"][0]["mxl_flow_id"] == out["video_flow_id"], "PATCH with auto")
+    own = http("GET", active, port=NMOS)[1]["transport_params"]
+    for value, enable in ((None, False), (None, True), ("auto", False), ("auto", True)):
+        ids = [{"mxl_domain_id": value, "mxl_flow_id": value}]
+        code, body = patch({"master_enable": enable, "transport_params": ids, "activation": now})
+        state = http("GET", active, port=NMOS)[1]
+        expect(code == 200 and body["transport_params"] == own and (state["master_enable"], state["transport_params"]) == (enable, own),
+               f"PATCH with {json.dumps(value)}, master_enable {enable}: the own ids")
     code, body = patch({"master_enable": False})
     expect(code == 200 and body["master_enable"] is False and writes() and http("GET", active, port=NMOS)[1]["master_enable"], "staged only: active stays")
     patch({"activation": now})
