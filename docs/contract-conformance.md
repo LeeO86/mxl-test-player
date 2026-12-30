@@ -1,6 +1,6 @@
 # Conformance with the media function contract
 
-State: version 1.5.0, contract version 1.0 (27 December 2026). "Lab" means checked by hand with this code. `flows.py`, `contract.py`, `senders.py`, `restart.py`, `lifecycle.py` and `slow_ui.py` are in `tests/integration/` and run in CI. Requirements for the platform (PLT) are not listed.
+State: version 1.6.0, contract version 1.0 (27 December 2026). "Lab" means checked by hand with this code. `flows.py`, `contract.py`, `senders.py`, `restart.py`, `lifecycle.py` and `slow_ui.py` are in `tests/integration/` and run in CI. Requirements for the platform (PLT) are not listed.
 
 Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-5, STA-12, EXP-3, RES-5, RES-6, REL-8, REL-9.
 
@@ -48,7 +48,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-5, STA-12, EXP-3, RES-5, R
 | MXL-14 | not applicable | No readers |
 | MXL-15 | met | `MXL_TAG` in `CMakeLists.txt` |
 | MXL-16 | met | Commit 218ddaa, as the other functions of mxl-stack |
-| MXL-17 | met | No change of the commit in 1.5.0 |
+| MXL-17 | met | No change of the commit in 1.6.0 |
 
 ## Time
 
