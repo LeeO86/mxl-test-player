@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -113,6 +114,7 @@ private:
     void save_index() const;
     void save_item(const LibraryItem& it) const;
     bool convert_one(LibraryItem& item, const VideoFormat& format, ConvertJob& job);
+    void set_progress(const std::string& job_id, double progress);
     void enqueue(const std::string& id, const VideoFormat& format);
 
     Config cfg_;
@@ -135,6 +137,10 @@ private:
 };
 
 const char* item_type_name(ItemType t);
+
+// Seconds of output written, from a line of ffmpeg's -progress report ("out_time_us=…").
+// Negative for other lines and for "N/A".
+double ffmpeg_out_time_s(std::string_view line);
 ItemType parse_item_type(std::string_view s);
 
 }  // namespace mtp

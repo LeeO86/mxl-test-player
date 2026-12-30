@@ -37,3 +37,4 @@ jobs:
           python3 tests/integration/contract.py
           python3 tests/integration/senders.py
           python3 tests/integration/restart.py
+          python3 tests/integration/convert_progress.py
