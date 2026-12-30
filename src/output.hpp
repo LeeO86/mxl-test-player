@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -49,9 +50,15 @@ public:
     void command(const std::string& action);
     void set_source(const SourceDesc& src);
     void set_burnin(const BurnInConfig& b);
-    void patch(const nlohmann::json& body);
+    void patch(const nlohmann::json& body, const std::string& client = "saved state");
     void seek(std::int64_t frame);
-    void set_master(const std::string& sender_id, bool enabled);
+    // The output shows the library item: its source or an entry of its playlist (not while it is
+    // stopped), or a moving box, which a stopped output shows too.
+    bool on_air(const std::string& item_id) const;
+    // `client`: who asked, for the log.
+    void set_master(const std::string& sender_id, bool enabled, const std::string& client);
+    // Seconds since the writer thread last went round its loop; 0 before it runs.
+    double writer_stalled_s() const;
     // The library changed (a conversion finished): media that was not ready is loaded again.
     void library_changed();
     std::vector<std::uint8_t> thumbnail() const;
@@ -60,6 +67,8 @@ public:
     // flow_def.json of every flow this output writes (also its IS-04 flows).
     std::vector<std::string> flow_definitions() const;
     VideoFormat format() const;
+    // Every flow of the output whose sender is on is in the domain (looked at twice a second).
+    bool flows_ready() const { return flows_ready_.load(); }
     std::uint64_t grains() const { return grains_.load(); }
     std::uint64_t underruns() const { return underruns_.load(); }
     std::uint64_t loops_done() const { return loops_.load(); }
@@ -117,7 +126,19 @@ private:
         std::string video, audio, data, key;  // empty when the flow is off
     };
     static FlowDefs flow_defs(const OutputIds& ids, const OutputConfig& cfg, const VideoFormat& fmt);
-    void reopen(const OutputConfig& cfg, const VideoFormat& fmt);
+    // The flows to write: the output has them and their sender is on (IS-05 master_enable).
+    struct FlowSet {
+        bool video = false, audio = false, data = false, key = false;
+        bool operator==(const FlowSet&) const = default;
+    };
+    FlowSet wanted_flows(const OutputConfig& cfg) const;
+    void reopen(const OutputConfig& cfg, const VideoFormat& fmt, const FlowSet& on);
+    // Opens every wanted flow that is not open or whose files are gone, and releases the ones not
+    // wanted, which removes them from the domain. Opening or removing a video flow takes up to 100 ms:
+    // without `wait` it runs beside the writer, so the other flows have no gap. True when a flow changed.
+    bool update_flows(const OutputConfig& cfg, const VideoFormat& fmt, const FlowSet& on, bool look, bool wait);
+    void apply_flow(MxlFlow& flow, const std::string& def, bool on, std::uint32_t max_commit, std::string& last_error);
+    bool flows_present(const FlowSet& on) const;
     AudioProgram program_for(const SourceDesc& src, int channels) const;
     Media load_media(const SourceDesc& src, const VideoFormat& fmt) const;
     Media load_animation(const LibraryItem& item, const std::filesystem::path& dir, const VideoFormat& fmt) const;
@@ -155,6 +176,7 @@ private:
     std::atomic<bool> master_a_{true};
     std::atomic<bool> master_d_{true};
     std::atomic<bool> master_k_{true};
+    std::atomic<std::int64_t> writer_beat_ms_{0};  // steady clock, each time round the writer's loop
     std::atomic<std::uint64_t> grains_{0};
     std::atomic<std::uint64_t> underruns_{0};
     std::atomic<std::uint64_t> loops_{0};
@@ -181,7 +203,15 @@ private:
     std::vector<std::vector<std::uint8_t>> stream_pool_;  // frame buffers to reuse
 
     MxlFlow video_, audio_, data_, key_;
+    // While `running` is valid the flow belongs to that task: the writer does not touch it.
+    struct FlowTask {
+        std::future<void> running;
+        bool on = false;    // what it was started for
+        std::string error;  // the last one logged
+    };
+    FlowTask video_task_, audio_task_, data_task_, key_task_;
     bool flows_open_ = false;
+    std::atomic<bool> flows_ready_{false};
 
     struct Sprite {
         std::string id;
@@ -189,7 +219,11 @@ private:
         std::vector<std::vector<std::uint8_t>> frames;
         std::vector<double> durations;
     };
-    Sprite sprites_[2];
+    // The moving boxes' sprites. The loader thread reads them: a library volume that hangs must
+    // not hold up the writer.
+    std::atomic<std::shared_ptr<const Sprite>> sprites_[2];
+    void load_sprite(int box, const std::string& id);
+    void switch_master(std::atomic<bool>& master, bool enabled, const char* sender, const std::string& client);
 
     // The writer publishes a rendered frame every few grains; thumbnail() encodes
     // the JPEG from it when asked, so the writer thread never encodes.

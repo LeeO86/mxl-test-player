@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(mxl-test-player VERSION 1.3.4 LANGUAGES CXX C)
+project(mxl-test-player VERSION 1.5.0 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -121,6 +121,7 @@ if(PLAYER_WITH_MXL)
 endif()
 
 set(PLAYER_SOURCES
+    src/util.cpp
     src/format.cpp
     src/uuid_util.cpp
     src/v210.cpp
@@ -173,6 +174,9 @@ if(PLAYER_BUILD_TESTS)
     # Lab tool of tests/integration/keying.py: one grain's payload as a reader gets it.
     add_executable(player_grain_dump tests/tools/grain_dump.cpp)
     target_link_libraries(player_grain_dump PRIVATE mxl::mxl)
+    # Lab tool of tests/integration/flows.py: the beep of the A/V sync pattern against its flash.
+    add_executable(player_av_sync tests/tools/av_sync.cpp)
+    target_link_libraries(player_av_sync PRIVATE mxl::mxl)
 endif()
 
 install(TARGETS mxl-test-player RUNTIME DESTINATION bin)

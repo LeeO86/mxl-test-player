@@ -1,11 +1,81 @@
 # Changelog
 
-## Unreleased
+## [Unreleased]
 
 ### Fixes
 
 - **A running conversion shows its progress.** A job in `/api/v1/jobs` (and its bar in the Library tab) stayed at 0 % until it was done, because ffmpeg ran without a progress report and nothing passed one on. ffmpeg now writes `-progress` to its stdout (every 0.5 s); the video transcode fills the job's `progress` up to 0.9 against the source's duration, the audio steps it to 0.95, and a finished job is 1. With `-nostats` the conversion log on a failure holds ffmpeg's messages instead of hundreds of status lines.
 - New tests: a unit test for reading ffmpeg's report and `tests/integration/convert_progress.py` (CI): a 4 s clip converted to 1080p50 with one thread reports values between 0 and 1 that only go up, and 1 when done.
+
+## 1.5.0 (2026-12-29)
+
+### Changes to know before the update
+
+- **A sender that is switched off (IS-05 `master_enable: false`, or the NMOS tab) now removes its flow from the MXL domain.** Before, only the writing stopped: the flow stayed on the disk with its last picture, and a reader took it for a flow that stands still. Switched on again, the flow has the same id and its first grain within a fraction of a second (about 0.1 s at 1080p50, 0.6 s at 2160p50), also when it was off for only a moment. The other senders, the preview and the output itself go on. The sender, flow and source stay in NMOS. **Senders that are off in a saved state are off after the update too, and their flows are then not in the domain.**
+- **An output directory that belongs to someone else ends the start with exit code 78** when `MXL_OUTPUT_DOMAIN_ID` is set and `domain_def.json` there has another id. Nothing is written there. Capital letters in the id do not matter. Before, the player logged an error and wrote its flows into that domain. Without `MXL_OUTPUT_DOMAIN_ID` nothing changes.
+- **`/livez` answers 503 when the writer thread of an output has not moved for 10 s**, and names it in the body and the log. Only a restart helps then. A registry, a viewer or a library volume that does not answer never causes it.
+- **`STATE_DIR` is a second name for `CONFIG_DIR`.** It was ignored before and works now: check that it is not set to something else by accident. Both set to different values end the start with 78.
+- **The output settings come back after a restart**: key mode, ANC, timecode source, drop frame, timecode type (`atc`), loop, pause audio and idle key. Before, they were lost and came from the configuration file again. The label, the format and the audio channels still come from the deployment. **For these settings the saved state now wins over `outputs` in the configuration file**, as it did for the burn-ins. At the first start after the update an output therefore has the key mode, ANC, timecode source and loop it ran with before, not those of the configuration file. An import restores the same settings; one with an unknown word in them (such as `"key_mode": "fillkey"`) is refused with 400 and nothing of it is taken.
+- **A library item that is on air is not deleted**: 409 with the names of the outputs. On air means that an output plays or holds it, has it in its playlist, or shows it as a moving box. A stopped output does not count.
+- Not changed, and now a fixed rule: an output that played goes on playing after a restart (from the start of its clip), a paused or stopped one stays so, and a sender that is off stays off. The ids depend on the position of the output (Out 1, Out 2, …).
+- Yes/no settings take `true/false`, `1/0`, `yes/no` and `on/off` in any case (`True` was refused before). **In the config file only `true` and `false` without quotes are allowed.** Everything else ends the start with 78: `"true"`, `"false"`, `"yes"`, `"on"`, `1`, `0`, `null`, a list or an object. Before, these were ignored and the default was used.
+- **The licence label of the image is `MIT AND Apache-2.0 AND GPL-2.0-or-later`; it was `MIT`.** The image ships FFmpeg as Ubuntu builds it, under the GPL, and the player in it is linked with it. This was so in earlier images too; only the label was wrong. The source code of the player stays MIT. See "Licence" in the README.
+- A version tag publishes only the full version (`1.2.3`). The moving tags `1.2` and `1` are no longer updated.
+
+### Fixes
+
+- An IS-05 PATCH with `null` for `mxl_domain_id` or `mxl_flow_id` on a sender now means its own domain and flow, like `auto` (BCP-007-03). Before, it got 400, so a sender could not be switched off that way.
+- An import that switches senders on or off tells NMOS too.
+- A restart in the middle of the start no longer replaces the saved state with a half restored one.
+- Opening a removed flow again no longer interrupts the other flows of the output, also at 2160p50 with 1 s of history. Measured with two outputs and five switches of video and of audio: no grain lost on either output. One limit: when video is switched off and on within some milliseconds, the same output can lose grains in the first second after it (2160p50: 0 to 12, 1080p50: 0 or 1, mostly none).
+- A library volume that hangs no longer stops the output of an animation in a moving box: the box is loaded beside the writer and appears when it is there.
+
+### New
+
+- Metric `sender_enabled{output,sender}` (0 or 1). The Outputs tab shows "off by NMOS".
+- Log lines `sender_disabled` and `sender_enabled` with the output, the sender and the address of the client that switched it (IS-05, web API or import).
+- A warning in the log and in the Outputs tab when two outputs have the same label.
+- `THIRD_PARTY_LICENSES.md`, also in the image under `/usr/share/doc/mxl-test-player/` with the licence texts and the package versions.
+- An image for a version tag is built only after all unit and integration tests of that commit, also when the run is started by hand. It stops when the registry does not say clearly that the version is new. New test `tests/integration/senders.py` (CI).
+
+## 1.4.0 (2026-12-28)
+
+This version corrects the audio timing and the A/V sync pattern, brings removed flows back by itself, and makes the health, NMOS and web interfaces stricter.
+
+### Changes to know before the update
+
+- **Audio is no longer one video grain early.** Before, every audio block came one grain before its picture: 20 ms at 50p and 1080i25, 40 ms at 25p. **If a receiver has a fixed audio delay that was set against this player, check that delay again.**
+- **`/readyz` stays 200 when the registry is lost later**, and no longer needs the Query API. It is 503 until the registry has accepted the node once and all output flows exist. To see a lost registry, use the new metric `mxl_test_player_nmos_registered`. The body is now JSON (`nmos_registered`, `timing_trusted` and, with 503, `reason`); it was the text `ok` or `not registered`.
+- **IS-05: a PATCH that cannot be applied is refused**, and nothing of it is taken: 400 for another flow or domain id, a wrong type or broken JSON, 501 for a scheduled activation. Before, all of these got 200. A PATCH without an activation is only staged.
+- **Uploads are checked.** Only real media files are accepted; a playlist file gets a failed conversion. An upload gets 413 when it has more bytes than announced, 400 when it is not complete or its name is longer than 200 bytes, and 507 when the library volume is full.
+- `PATCH /api/v1/outputs/{n}` checks all settings before it takes one over, and refuses `audio_channels` outside 2 to 64.
+- A preset or playlist whose `id` is not text is refused, and an import with wrong content is refused before anything is changed.
+- A request has 10 s to arrive, and each port keeps at most 128 connections: for a new one the oldest idle one is closed, not one whose upload is still arriving.
+- The registry gets only heartbeats while nothing changes; before, every resource got a new version every 5 s. A registry that lost its content is filled again at once.
+- The Kubernetes example drops all capabilities and uses a read-only root file system.
+
+### Fixes
+
+- **The web API checks requests more strictly, and a malformed one is refused with 400.** This update is recommended for everybody.
+- **No more audio gaps at 59.94, 29.97 and 1080i29.97.** One audio block in five was missing (two in five at 29.97p), and `underruns_total` counted up.
+- **Clips play without clicks at these rates**, also over the loop. A streamed clip no longer ends with a repeated frame without sound.
+- A clip that does not loop is silent after its end; its last sound was repeated as a buzz. The first frame after a pause has its sound.
+- **The flash and the beep of the A/V sync pattern are on the same frame.** They were up to half a second apart, different after every take. The audio signal `sync_beep` (preset *A/V sync*) beeps once per second; it was a nearly continuous tone.
+- **A flow or the whole output domain that is removed from outside is created again** within about half a second, with the same ids, and logged. Before, only a restart helped.
+- **A second player with the same settings no longer removes the domain of the running one**, for example in a rolling update with `MXL_CLEANUP_ON_EXIT=true`. The domain stays while another process writes a flow in it (`domain_cleanup_skipped`).
+- The MXL clean-up at start and the removal of the domain at stop run only when the domain has the player's own id and no other domain is inside.
+- **A stop with a registry that does not answer takes about 3 s and removes the own domain.** Before, it ran into `SHUTDOWN_TIMEOUT_S` and left the domain behind. A stop signal during the start is handled too.
+- A full volume no longer cuts off `state.json`. A state file that cannot be read is kept as `state.json.invalid`.
+- The Node API also answers single resources (`/senders/<id>`), the Connection API lists ids as IS-05 says, and `transporttype` exists. IS-04 senders carry the group hint of their flow.
+- Audio flows tell MXL their real block size (`maxCommitBatchSizeHint`, for example 960 at 50p instead of 480).
+- `conversion_duration_seconds` is a real histogram, and `upload_bytes_total` only goes up.
+- An upload named like `chunk-0` works.
+
+### New
+
+- Metrics `nmos_registered`, `timing_trusted` and `build_info`. The start logs an error when the host clock does not know the TAI offset.
+- A version tag also creates the GitHub release: it checks the version, the CHANGELOG section and the deployment example, never replaces an existing image, and lists the image digest.
+- `docs/contract-conformance.md`, and the tests `flows.py` and `contract.py` in `tests/integration/` (CI).
 
 ## 1.3.4 (2026-12-02)
 

@@ -40,6 +40,9 @@ class Registry(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0") or 0)
         raw = self.rfile.read(length) if length else b""
+        if not self.query_ok:
+            self._code(503, b"")
+            return
         if self.path.startswith("/x-nmos/registration/v1.3/resource"):
             try:
                 doc = json.loads(raw.decode() or "{}")
@@ -122,7 +125,7 @@ def main():
             "SHUTDOWN_TIMEOUT_S": "8",
             "NMOS_SEED": "life-player",
             "NMOS_LABEL": "Life",
-            "NMOS_TAGS": '{"urn:x-srf:production":["life"],"urn:x-srf:function":["player"]}',
+            "NMOS_TAGS": '{"urn:x-example:production":["life"],"urn:x-example:function":["player"]}',
             "NMOS_HOST_ADDRESS": "10.9.8.7",
             "NMOS_REGISTRY_ADDRESS": "127.0.0.1",
             "NMOS_REGISTRY_PORT": str(REG),
@@ -150,7 +153,7 @@ def main():
                 break
             time.sleep(0.1)
         if not saw_503:
-            raise SystemExit("expected /readyz 503 before the Query API lists the node")
+            raise SystemExit("expected /readyz 503 before the registry takes the node")
         Registry.query_ok = True
         deadline = time.time() + 15
         while time.time() < deadline:
@@ -219,7 +222,7 @@ def main():
         self_doc = json.loads(nmos.read())
         if "10.9.8.7" not in self_doc.get("href", "") or self_doc.get("hostname") != "10.9.8.7":
             raise SystemExit(f"announced a name instead of the address: {self_doc}")
-        if "urn:x-srf:production" not in self_doc.get("tags", {}):
+        if "urn:x-example:production" not in self_doc.get("tags", {}):
             raise SystemExit(f"tags missing: {self_doc.get('tags')}")
 
         proc.send_signal(signal.SIGTERM)

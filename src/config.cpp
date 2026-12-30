@@ -55,10 +55,12 @@ double parse_double(const std::string& s, const char* key) {
     }
 }
 
-bool parse_bool(const std::string& s, const char* key) {
-    if (s == "1" || s == "true" || s == "TRUE" || s == "yes" || s == "on") return true;
-    if (s == "0" || s == "false" || s == "FALSE" || s == "no" || s == "off") return false;
-    throw ConfigError(std::string("invalid boolean for ") + key);
+bool parse_bool(const std::string& text, const char* key) {
+    std::string s = text;
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "1" || s == "true" || s == "yes" || s == "on") return true;
+    if (s == "0" || s == "false" || s == "no" || s == "off") return false;
+    throw ConfigError(std::string("invalid value for ") + key + ": " + text + " (true/false, 1/0, yes/no or on/off)");
 }
 
 nlohmann::json text_to_json_local(const TextLayerConfig& t) {
@@ -352,6 +354,12 @@ Config load_config(const std::string& file_path, const char* const* envp) {
             env.emplace(s.substr(0, eq), s.substr(eq + 1));
         }
     }
+    // STATE_DIR is the name the media functions share for CONFIG_DIR.
+    if (const auto dir = env_get(env, "STATE_DIR"); !dir.empty()) {
+        const auto old = env_get(env, "CONFIG_DIR");
+        if (!old.empty() && old != dir) throw ConfigError("CONFIG_DIR (" + old + ") and STATE_DIR (" + dir + ") are the same setting, but differ");
+        env["CONFIG_DIR"] = dir;
+    }
     Config c;
     // Where each setting came from (environment, file, argument or default), for GET /api/v1/config.
     std::map<std::string, std::string> origin;
@@ -396,10 +404,11 @@ Config load_config(const std::string& file_path, const char* const* envp) {
         return def;
     };
     auto pick_bool = [&](const char* envk, const char* filek, bool def) {
-        note(envk, file.contains(filek) && file.at(filek).is_boolean());
+        note(envk, file.contains(filek));
         if (auto e = env_get(env, envk); !e.empty()) return parse_bool(e, envk);
-        if (file.contains(filek) && file.at(filek).is_boolean()) return file.at(filek).get<bool>();
-        return def;
+        if (!file.contains(filek)) return def;
+        if (!file.at(filek).is_boolean()) throw ConfigError(std::string(filek) + " in the config file must be true or false");
+        return file.at(filek).get<bool>();
     };
 
     note("CONFIG_DIR", file.contains("config_dir") && file.at("config_dir").is_string());

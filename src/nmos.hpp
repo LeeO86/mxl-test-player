@@ -26,6 +26,7 @@ struct NmosSenderState {
     std::string format;  // urn:x-nmos:format:...
     nlohmann::json flow;  // the flow's flow_def.json, registered as the IS-04 flow
     bool master_enable = true;
+    nlohmann::json receiver_id = nullptr;  // as the last IS-05 activation set it
     int index = 0;
 };
 
@@ -74,14 +75,20 @@ public:
     void stop();
     void deregister();
     bool registered() const { return registered_.load(); }
+    // Registered at least once since the start: stays true when the registry goes away later.
+    bool was_registered() const { return was_registered_.load(); }
     bool registry_configured() const;
     void handle(const HttpRequest& req, HttpResponse& res);
     bool master_enabled(const std::string& sender_id) const;
-    std::function<void(const std::string& sender_id, bool enabled)> on_master;
+    std::function<void(const std::string& sender_id, bool enabled, const std::string& client)> on_master;
 
 private:
     void registry_loop(std::string host, int port);
     std::string version() const;
+    // The resource with its version, which changes only when the resource does.
+    nlohmann::json versioned(nlohmann::json resource);
+    void handle_sender(const HttpRequest& req, HttpResponse& res, const NmosModel& m, const NmosSenderState& s, const std::string& leaf);
+    void patch_staged(const HttpRequest& req, HttpResponse& res, const NmosModel& m, NmosSenderState s);
 
     mutable std::mutex mu_;
     NmosModel model_;
@@ -94,6 +101,16 @@ private:
     std::string query_host_;
     int query_port_ = 0;
     std::atomic<bool> registered_{false};
+    std::atomic<bool> was_registered_{false};
+    std::mutex versions_mu_;
+    std::map<std::string, std::pair<std::string, std::string>> versions_;  // id: body, version
+    // IS-05, by sender id. A staged value that is not activated yet; the time of the last activation.
+    struct Staged {
+        nlohmann::json master_enable;  // null: as active
+        nlohmann::json receiver_id;    // discarded: as active
+    };
+    std::map<std::string, Staged> staged_;
+    std::map<std::string, std::string> activated_;
     std::atomic<bool> saw_delete_{false};
 };
 

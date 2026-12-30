@@ -5,6 +5,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <map>
@@ -45,6 +46,13 @@ struct ConvertJob {
     double duration_s = 0;
 };
 
+struct ConversionDurations {
+    std::array<int, 8> bounds{1, 5, 15, 30, 60, 300, 900, 3600};  // seconds
+    std::array<std::uint64_t, 8> counts{};                       // up to each bound, cumulative
+    std::uint64_t count = 0;
+    double sum = 0;
+};
+
 class Library {
 public:
     explicit Library(Config cfg);
@@ -62,7 +70,9 @@ public:
     LibraryItem ingest_file(const std::string& path, const std::string& name, const nlohmann::json& options, const VideoFormat& format);
 
     bool reconvert(const std::string& id, const nlohmann::json& options, const VideoFormat& format, std::string& error);
-    bool remove(const std::string& id, std::string& error);
+    // `refuse` runs in the same step as the removal: no other change of the library comes between. A
+    // text it returns is the reason why the item stays.
+    bool remove(const std::string& id, std::string& error, const std::function<std::string()>& refuse = {});
     bool update_meta(const std::string& id, const std::string& name, const std::vector<std::string>& tags, std::string& error);
     void mark_used(const std::string& id, bool used);
     void purge_uploads();
@@ -70,6 +80,7 @@ public:
     void ensure_format(const std::string& id, const VideoFormat& format);
 
     std::vector<ConvertJob> jobs() const;
+    ConversionDurations conversion_durations() const;
     std::string item_dir(const std::string& id) const;
     std::uint64_t total_bytes() const;
     int item_count() const;
@@ -110,6 +121,7 @@ private:
     mutable std::mutex mu_;
     std::vector<LibraryItem> items_;
     std::vector<ConvertJob> jobs_;
+    ConversionDurations durations_;
     std::vector<std::thread> workers_;
     std::thread watcher_;
     std::atomic<bool> stop_{false};

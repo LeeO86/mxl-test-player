@@ -19,6 +19,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <unistd.h>
@@ -121,18 +122,27 @@ struct App::Impl {
     std::vector<json> playlists;
     std::map<std::string, Upload> uploads;
     std::mutex mu;
+    std::string state_error;  // the last one logged
+    std::mutex nmos_mu;  // refresh_nmos(): the outputs are read and handed over as one step
+    std::set<std::string> same_labels;  // used by more than one output, as logged last (nmos_mu)
+    std::atomic<bool> stalled{false};  // /livez answered 503 last
     std::mutex state_mu;  // one writer of the state file at a time (HTTP threads, outputs, IS-05)
     std::atomic<bool> stop{false};
     std::atomic<bool> shut{false};
     std::atomic<int> code{0};
+    std::atomic<std::uint64_t> upload_bytes{0};  // received since the start
     std::thread meter_thread;
     void shutdown_now();
 
     explicit Impl(Config c)
         : cfg(std::move(c)), library(cfg) {}
 
+    json outputs_state() const;
     void save_state();
     void load_state();
+    void apply_state(const json& j, const std::string& client);
+    std::string not_ready_reason() const;
+    std::string stalled_thread() const;
     void refresh_nmos();
     json metrics() const;
     void handle(const HttpRequest& req, HttpResponse& res);
@@ -144,29 +154,67 @@ Output* App::Impl::out(int index) {
     return outputs[static_cast<std::size_t>(index)].get();
 }
 
-void App::Impl::save_state() {
-    std::lock_guard state_lock(state_mu);
+// The output settings that come back after a restart. Not among them: the format, the audio
+// channels and the label, because the deployment sets those.
+static const char* const kRestored[] = {"key_mode", "anc", "tc_source", "drop_frame", "atc", "loop", "pause_audio", "idle_key"};
+
+// Per output what the state file and the export hold.
+json App::Impl::outputs_state() const {
     json arr = json::array();
     for (const auto& o : outputs) {
-        auto st = o->status();
-        arr.push_back(json{{"source", st["source"]},
-                           {"transport", st["transport"]},
-                           {"loop", st["loop"]},
-                           {"burnin", st["burnin"]},
-                           {"label", st["label"]},
-                           {"format", st["format"]},
-                           {"key_mode", st["key_mode"]},
-                           {"anc", st["anc"]},
-                           {"tc_source", st["tc_source"]},
-                           {"master_video", st.value("master_video", true)},
-                           {"master_audio", st.value("master_audio", true)},
-                           {"master_data", st.value("master_data", true)},
-                           {"master_key", st.value("master_key", true)}});
+        const auto st = o->status();
+        json e;
+        for (const char* key : {"source", "transport", "burnin", "label", "format", "master_video", "master_audio", "master_data", "master_key"}) e[key] = st.at(key);
+        for (const char* key : kRestored) e[key] = st.at(key);
+        arr.push_back(std::move(e));
     }
+    return arr;
+}
+
+void App::Impl::save_state() {
+    std::lock_guard state_lock(state_mu);
     std::error_code ec;
     fs::create_directories(fs::path(cfg.state_path).parent_path(), ec);
-    std::ofstream f(cfg.state_path);
-    f << json{{"outputs", arr}, {"presets", presets}, {"playlists", playlists}}.dump(2);
+    const auto error = write_file_atomic(cfg.state_path, json{{"outputs", outputs_state()}, {"presets", presets}, {"playlists", playlists}}.dump(2));
+    if (error != state_error && !error.empty()) log_error("state: " + error + "; the last saved state stays");  // once, not at every change
+    state_error = error;
+}
+
+// Presets and playlists are looked up by their id: one that is no text would make every lookup fail.
+static bool has_bad_id(const json& entry) { return entry.contains("id") && !entry.at("id").is_string(); }
+
+// An import with a word the player does not know is refused. (A PATCH takes the default for it.)
+static void check_words(const json& state) {
+    static const std::map<std::string, std::vector<std::string>> known{{"key_mode", {"off", "fill_key", "v210a"}},
+                                                                       {"tc_source", {"tai", "utc", "local", "media", "free"}},
+                                                                       {"atc", {"ltc", "vitc1", "vitc2", "ATC_LTC", "ATC_VITC1", "ATC_VITC2"}},
+                                                                       {"pause_audio", {"silence", "hold", "hold_tone"}},
+                                                                       {"idle_key", {"opaque", "transparent"}}};
+    for (const auto& o : state.value("outputs", json::array()))
+        for (const auto& [key, words] : known)
+            if (o.contains(key) && std::find(words.begin(), words.end(), o.at(key).get<std::string>()) == words.end())
+                throw Error("unknown " + key + ": " + o.at(key).get<std::string>());
+}
+
+// Throws when a value has the wrong type, before anything of it is used.
+static void check_state(const json& j) {
+    if (!j.is_object()) throw Error("the state is not a JSON object");
+    for (const char* key : {"outputs", "presets", "playlists"}) {
+        if (!j.contains(key)) continue;
+        if (!j.at(key).is_array()) throw Error(std::string(key) + " is not a list");
+        for (const auto& e : j.at(key))
+            if (!e.is_object()) throw Error("an entry of " + std::string(key) + " is not an object");
+    }
+    if (!j.contains("outputs")) return;
+    for (const auto& o : j.at("outputs")) {
+        if (o.contains("burnin")) burnin_from_json(o.at("burnin"));
+        if (o.contains("source")) source_from_json(o.at("source"));
+        if (o.contains("transport")) (void)o.at("transport").get<std::string>();
+        for (const char* key : {"key_mode", "tc_source", "atc", "pause_audio", "idle_key"})
+            if (o.contains(key)) (void)o.at(key).get<std::string>();
+        for (const char* key : {"anc", "drop_frame", "loop", "master_video", "master_audio", "master_data", "master_key"})
+            if (o.contains(key)) (void)o.at(key).get<bool>();
+    }
 }
 
 void App::Impl::load_state() {
@@ -175,28 +223,55 @@ void App::Impl::load_state() {
     json j;
     try {
         in >> j;
-    } catch (...) {
+        check_state(j);
+    } catch (const std::exception& ex) {
+        // Kept for a look: the first change writes a new state file.
+        const auto aside = cfg.state_path + ".invalid";
+        std::error_code ec;
+        fs::rename(cfg.state_path, aside, ec);
+        log_error("state: " + cfg.state_path + " cannot be read (" + ex.what() + "): start without it" + (ec ? "" : ", kept as " + aside));
         return;
     }
+    apply_state(j, "saved state");
+}
+
+void App::Impl::apply_state(const json& state, const std::string& client) {
+    json j = state;
     if (j.contains("presets") && j["presets"].is_array()) presets = j["presets"].get<std::vector<json>>();
     if (j.contains("playlists") && j["playlists"].is_array()) playlists = j["playlists"].get<std::vector<json>>();
+    // From a state file of an older version, which took such ids.
+    std::erase_if(presets, has_bad_id);
+    std::erase_if(playlists, has_bad_id);
     if (!j.contains("outputs")) return;
     int i = 0;
     for (const auto& o : j["outputs"]) {
         if (i >= static_cast<int>(outputs.size())) break;
+        // Only what differs: a key mode set again would open the flows again.
+        const auto st = outputs[i]->status();
+        json settings = json::object();
+        for (const char* key : kRestored)
+            if (o.contains(key) && o.at(key) != st.at(key)) settings[key] = o.at(key);
+        if (!settings.empty()) outputs[i]->patch(settings, client);
         if (o.contains("burnin")) outputs[i]->set_burnin(burnin_from_json(o["burnin"]));
         if (o.contains("source")) outputs[i]->set_source(source_from_json(o["source"]));
         if (o.contains("transport")) outputs[i]->command(o["transport"].get<std::string>() == "pause" ? "pause" : o["transport"].get<std::string>() == "stop" ? "stop" : "play");
         const auto ids = outputs[i]->ids();
-        if (o.contains("master_video")) outputs[i]->set_master(ids.video_sender.str(), o.at("master_video").get<bool>());
-        if (o.contains("master_audio")) outputs[i]->set_master(ids.audio_sender.str(), o.at("master_audio").get<bool>());
-        if (o.contains("master_data")) outputs[i]->set_master(ids.data_sender.str(), o.at("master_data").get<bool>());
-        if (o.contains("master_key")) outputs[i]->set_master(ids.key_sender.str(), o.at("master_key").get<bool>());
+        if (o.contains("master_video")) outputs[i]->set_master(ids.video_sender.str(), o.at("master_video").get<bool>(), client);
+        if (o.contains("master_audio")) outputs[i]->set_master(ids.audio_sender.str(), o.at("master_audio").get<bool>(), client);
+        if (o.contains("master_data")) outputs[i]->set_master(ids.data_sender.str(), o.at("master_data").get<bool>(), client);
+        if (o.contains("master_key")) outputs[i]->set_master(ids.key_sender.str(), o.at("master_key").get<bool>(), client);
         ++i;
     }
 }
 
 void App::Impl::refresh_nmos() {
+    std::lock_guard lock(nmos_mu);
+    std::set<std::string> labels, same;
+    for (const auto& o : outputs)
+        if (const auto label = o->status().value("label", ""); !labels.insert(label).second) same.insert(label);
+    for (const auto& label : same)
+        if (!same_labels.count(label)) log_warn("more than one output has the label \"" + label + "\": they look the same in NMOS and in a multiviewer");
+    same_labels = same;
     NmosModel m;
     m.node_id = node.str();
     m.device_id = uuid_v5(node, "device").str();
@@ -284,6 +359,22 @@ json App::Impl::metrics() const {
     return json();  // placeholder, real text returned by handle
 }
 
+std::string App::Impl::not_ready_reason() const {
+    for (const auto& o : outputs)
+        if (!o->flows_ready()) return "the flows of output " + std::to_string(o->index() + 1) + " do not exist";
+    if (nmos.registry_configured() && !nmos.was_registered()) return "not registered at the NMOS registry yet";
+    return {};
+}
+
+// The writer of an output goes round for every grain, whatever the output plays: when it stands
+// still for 10 s only a restart helps. It never waits for the registry, the library volume or a client.
+std::string App::Impl::stalled_thread() const {
+    for (const auto& o : outputs)
+        if (const double s = o->writer_stalled_s(); s >= 10)
+            return "the writer thread of output " + std::to_string(o->index() + 1) + " has not moved for " + std::to_string(static_cast<int>(s)) + " s";
+    return {};
+}
+
 void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
     if (widget_path(req.path)) {
         // The widget page is the UI's index.html; main.js mounts the widget for /widget/ paths.
@@ -302,16 +393,21 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
     };
     const auto& path = req.path;
     if (path == "/livez") {
-        res.set_text("ok\n", "text/plain");
+        const auto stuck = stalled_thread();
+        if (const bool now = !stuck.empty(); stalled.exchange(now) != now) {
+            if (now) log_error("livez: " + stuck);
+            else log_info("livez: all writer threads run again");
+        }
+        res.status = stuck.empty() ? 200 : 503;
+        res.set_text(stuck.empty() ? "ok\n" : stuck + "\n", "text/plain");
         return;
     }
     if (path == "/readyz") {
-        if (nmos.registry_configured() && !nmos.registered()) {
-            res.status = 503;
-            res.set_text("not registered\n", "text/plain");
-            return;
-        }
-        res.set_text("ok\n", "text/plain");
+        // A registry that is lost later does not change the code: the player goes on playing.
+        const auto reason = not_ready_reason();
+        json body{{"status", reason.empty() ? "ok" : "not ready"}, {"nmos_registered", nmos.registered()}, {"timing_trusted", timing_trusted()}};
+        if (!reason.empty()) body["reason"] = reason;
+        text(body, reason.empty() ? 200 : 503);
         return;
     }
     if (path == "/statusz") {
@@ -322,6 +418,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
     }
     if (path == "/metrics") {
         std::ostringstream os;
+        os.precision(15);
         os << "# HELP mxl_test_player_grains_written_total Grains committed\n# TYPE mxl_test_player_grains_written_total counter\n";
         os << "# TYPE mxl_test_player_underruns_total counter\n# TYPE mxl_test_player_loops_total counter\n";
         os << "# TYPE mxl_test_player_output_state gauge\n# TYPE mxl_test_player_decode_ahead_frames gauge\n";
@@ -330,6 +427,8 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
         os << "# TYPE mxl_test_player_library_bytes gauge\n# TYPE mxl_test_player_upload_bytes_total counter\n";
         os << "# TYPE mxl_test_player_conversion_jobs gauge\n# TYPE mxl_test_player_source_info gauge\n";
         os << "# TYPE mxl_test_player_conversion_duration_seconds histogram\n";
+        os << "# HELP mxl_test_player_sender_enabled 0 while the sender is off (IS-05 master_enable): its flow is not in the domain\n";
+        os << "# TYPE mxl_test_player_sender_enabled gauge\n";
         for (auto& o : outputs) {
             const auto st = o->status();
             const std::string tr = st.value("transport", "stop");
@@ -342,6 +441,10 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             os << "mxl_test_player_stream_missed_total{output=\"" << o->index() << "\"} " << o->stream_missed() << "\n";
             os << "mxl_test_player_ram_clip_bytes{output=\"" << o->index() << "\"} " << o->ram_bytes() << "\n";
             os << "mxl_test_player_source_info{output=\"" << o->index() << "\",source=\"" << st["source"].value("type", "pattern") << "\"} 1\n";
+            for (const std::string role : {"video", "audio", "data", "key"}) {
+                if ((role == "data" && !st.value("anc", true)) || (role == "key" && st.value("key_mode", "off") != "fill_key")) continue;
+                os << "mxl_test_player_sender_enabled{output=\"" << o->index() << "\",sender=\"" << role << "\"} " << st.value("master_" + role, true) << "\n";
+            }
         }
         os << "# TYPE mxl_test_player_ram_budget_used_bytes gauge\nmxl_test_player_ram_budget_used_bytes " << library.ram_used() << "\n";
         int counts[4] = {};
@@ -352,23 +455,31 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             else if (j.state == "running") k = 1;
             else if (j.state == "failed") k = 3;
             counts[k]++;
-            if (j.duration_s > 0) os << "mxl_test_player_conversion_duration_seconds_sum " << j.duration_s << "\n";
         }
+        const auto durations = library.conversion_durations();
+        for (std::size_t k = 0; k < durations.bounds.size(); ++k)
+            os << "mxl_test_player_conversion_duration_seconds_bucket{le=\"" << durations.bounds[k] << "\"} " << durations.counts[k] << "\n";
+        os << "mxl_test_player_conversion_duration_seconds_bucket{le=\"+Inf\"} " << durations.count << "\n";
+        os << "mxl_test_player_conversion_duration_seconds_sum " << durations.sum << "\n";
+        os << "mxl_test_player_conversion_duration_seconds_count " << durations.count << "\n";
         for (int k = 0; k < 4; ++k) os << "mxl_test_player_conversion_jobs{state=\"" << names[k] << "\"} " << counts[k] << "\n";
         os << "mxl_test_player_library_items " << library.item_count() << "\n";
         os << "mxl_test_player_library_bytes " << library.total_bytes() << "\n";
-        std::uint64_t up = 0;
-        {
-            std::lock_guard lock(mu);
-            for (const auto& u : uploads) up += u.second.size;
-        }
-        os << "mxl_test_player_upload_bytes_total " << up << "\n";
+        os << "mxl_test_player_upload_bytes_total " << upload_bytes << "\n";
+        os << "# HELP mxl_test_player_nmos_registered 1 while the NMOS registry has this node\n# TYPE mxl_test_player_nmos_registered gauge\n";
+        os << "mxl_test_player_nmos_registered " << nmos.registered() << "\n";
+        os << "# HELP mxl_test_player_timing_trusted 1 when the host clock knows the TAI offset (37 s)\n# TYPE mxl_test_player_timing_trusted gauge\n";
+        os << "mxl_test_player_timing_trusted " << timing_trusted() << "\n";
+        os << "# TYPE mxl_test_player_build_info gauge\n";
+        os << "mxl_test_player_build_info{version=\"" PLAYER_VERSION "\",mxl_revision=\"" PLAYER_MXL_REVISION "\"} 1\n";
         res.set_text(os.str(), "text/plain; version=0.0.4");
         return;
     }
     auto body_json = [&]() {
         if (req.body.empty()) return json::object();
-        return json::parse(std::string(req.body.begin(), req.body.end()));
+        const std::string body(req.body.begin(), req.body.end());
+        if (json_too_deep(body)) throw Error("more than 64 nested levels");
+        return json::parse(body);
     };
     try {
         if (path == "/api/v1/config/export" && req.method == "GET") {
@@ -381,26 +492,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                             {"nmos_label", cfg.nmos_label},
                             {"nmos_seed", cfg.nmos_seed},
                             {"nmos_host_address", cfg.nmos_host_address}}},
-                      {"state", json{{"outputs", [&] {
-                                          json arr = json::array();
-                                          for (const auto& o : outputs) {
-                                              auto st = o->status();
-                                              arr.push_back(json{{"source", st["source"]},
-                                                                  {"transport", st["transport"]},
-                                                                  {"loop", st["loop"]},
-                                                                  {"burnin", st["burnin"]},
-                                                                  {"label", st["label"]},
-                                                                  {"format", st["format"]},
-                                                                  {"key_mode", st["key_mode"]},
-                                                                  {"anc", st["anc"]},
-                                                                  {"tc_source", st["tc_source"]},
-                                                                  {"master_video", st["master_video"]},
-                                                                  {"master_audio", st["master_audio"]},
-                                                                  {"master_data", st["master_data"]},
-                                                                  {"master_key", st["master_key"]}});
-                                          }
-                                          return arr;
-                                      }()},
+                      {"state", json{{"outputs", outputs_state()},
                                       {"presets", presets},
                                       {"playlists", playlists}}}});
             return;
@@ -408,13 +500,14 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
         if (path == "/api/v1/config/import" && req.method == "POST") {
             auto doc = body_json();
             json state = doc.contains("state") ? doc.at("state") : doc;
-            {
-                std::ofstream f(cfg.state_path);
-                f << state.dump(2);
-            }
-            if (state.contains("presets")) presets = state.at("presets").get<std::vector<json>>();
-            if (state.contains("playlists")) playlists = state.at("playlists").get<std::vector<json>>();
-            load_state();
+            check_state(state);
+            check_words(state);
+            for (const char* key : {"presets", "playlists"})
+                for (const auto& e : state.value(key, json::array()))
+                    if (has_bad_id(e)) throw Error("an id in " + std::string(key) + " is not text");
+            if (!state.contains("outputs") && !state.contains("presets") && !state.contains("playlists")) throw Error("no outputs, presets or playlists in it");
+            apply_state(state, req.client + " (import)");
+            refresh_nmos();
             save_state();
             text(json{{"ok", true}});
             return;
@@ -464,7 +557,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                 return;
             }
             if (leaf.empty() && (req.method == "PATCH" || req.method == "PUT")) {
-                o->patch(body_json());
+                o->patch(body_json(), req.client + " (web API)");
                 refresh_nmos();
                 save_state();
                 text(o->status());
@@ -588,8 +681,14 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                 return;
             }
             if (leaf.empty() && req.method == "DELETE") {
+                const auto on_air = [&]() -> std::string {
+                    std::string users;
+                    for (const auto& o : outputs)
+                        if (o->on_air(id)) users += (users.empty() ? "" : ", ") + o->status().value("label", "");
+                    return users.empty() ? "" : "the item is on air on " + users + ": play something else there first";
+                };
                 std::string err;
-                if (!library.remove(id, err)) {
+                if (!library.remove(id, err, on_air)) {
                     text(json{{"error", err}}, 409);
                     return;
                 }
@@ -639,8 +738,13 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             auto b = body_json();
             Upload u;
             u.id = uuid_v5(uuid_namespace_dns(), b.value("name", "upload") + std::to_string(uploads.size())).str();
-            u.name = b.value("name", "upload.bin");
-            u.size = b.value("size", 0);
+            // Only the file name: a path in it would write outside the library.
+            u.name = fs::path(b.value("name", "upload.bin")).filename().string();
+            if (u.name.empty() || u.name == "." || u.name == ".." || u.name.size() > 200) {
+                text(json{{"error", "invalid file name"}}, 400);
+                return;
+            }
+            u.size = b.value("size", std::uint64_t{0});
             u.options = b.value("options", json::object());
             if (u.size > cfg.upload_limit_bytes) {
                 text(json{{"error", "file exceeds upload limit"}}, 413);
@@ -667,21 +771,48 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             if (rest.find("/chunks/") != std::string::npos && req.method == "PUT") {
                 const auto num = std::stoi(rest.substr(rest.rfind('/') + 1));
                 auto dest = fs::path(cfg.library_dir) / "_uploads" / id / ("chunk-" + std::to_string(num));
+                std::uint64_t total = req.body.size();
+                std::error_code ec;
+                for (const auto& [n, file] : it->second.chunks)
+                    if (n != num) total += fs::file_size(file, ec);
+                if (total > (it->second.size > 0 ? it->second.size : cfg.upload_limit_bytes)) {
+                    text(json{{"error", "more bytes than announced"}}, 413);
+                    return;
+                }
                 std::ofstream out(dest, std::ios::binary);
                 out.write(reinterpret_cast<const char*>(req.body.data()), static_cast<std::streamsize>(req.body.size()));
+                out.close();
+                if (!out) {
+                    it->second.chunks.erase(num);
+                    fs::remove(dest, ec);
+                    text(json{{"error", "chunk not written, is the library volume full?"}}, 507);
+                    return;
+                }
                 it->second.chunks[num] = dest;
+                upload_bytes += req.body.size();
                 text(json{{"ok", true}, {"chunk", num}, {"bytes", req.body.size()}});
                 return;
             }
             if (rest.size() >= id.size() + 9 && rest.find("/complete") != std::string::npos && req.method == "POST") {
-                auto assembled = fs::path(cfg.library_dir) / "_uploads" / id / it->second.name;
+                auto assembled = fs::path(cfg.library_dir) / "_uploads" / id / ("file-" + it->second.name);
                 {
                     std::ofstream out(assembled, std::ios::binary);
                     for (const auto& ch : it->second.chunks) {
                         std::ifstream in(ch.second, std::ios::binary);
                         out << in.rdbuf();
                     }
-                    out.flush();
+                    out.close();
+                    std::error_code ec;
+                    if (!out) {
+                        fs::remove(assembled, ec);
+                        text(json{{"error", "file not written, is the library volume full?"}}, 507);
+                        return;
+                    }
+                    if (it->second.size > 0 && fs::file_size(assembled, ec) != it->second.size) {
+                        fs::remove(assembled, ec);
+                        text(json{{"error", "upload incomplete"}}, 400);
+                        return;
+                    }
                 }
                 auto opts = it->second.options;
                 auto name = it->second.name;
@@ -706,6 +837,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
         }
         if (path == "/api/v1/presets" && req.method == "POST") {
             auto b = body_json();
+            if (has_bad_id(b)) throw Error("id is not text");
             if (!b.contains("id")) b["id"] = uuid_v5(node, b.value("name", "preset")).str();
             b["builtin"] = false;
             presets.push_back(b);
@@ -726,6 +858,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
         }
         if (path == "/api/v1/playlists" && req.method == "POST") {
             auto b = body_json();
+            if (has_bad_id(b)) throw Error("id is not text");
             if (!b.contains("id")) b["id"] = uuid_v5(node, std::to_string(playlists.size()) + b.value("name", "pl")).str();
             playlists.push_back(b);
             save_state();
@@ -782,7 +915,8 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             text(json{{"error", "bad path"}}, 400);
             return;
         }
-        fs::path file = fs::path(web_root) / rel.substr(1);
+        // relative_path(): "//etc/passwd" would replace the web root by an absolute path.
+        fs::path file = fs::path(web_root) / fs::path(rel).relative_path();
         if (fs::is_directory(file)) file /= "index.html";
         if (!fs::exists(file)) file = fs::path(web_root) / "index.html";
         if (fs::exists(file) && fs::is_regular_file(file)) {
@@ -806,23 +940,27 @@ App::App(Config cfg) : impl_(new Impl(std::move(cfg))) {
         else impl_->cfg.font_dir = "assets/fonts";
     }
     impl_->web_root = find_web_root(impl_->cfg);
-    impl_->mxl.open(impl_->cfg.mxl_domain_dir, impl_->domain_id, impl_->cfg.history_duration_ns);
+    impl_->mxl.open(impl_->cfg.mxl_domain_dir, impl_->domain_id, impl_->cfg.history_duration_ns, !impl_->cfg.mxl_domain_id.empty());
     impl_->domain_id = impl_->mxl.domain_id();
     for (int i = 0; i < impl_->cfg.outputs; ++i) {
         auto o = std::make_unique<Output>(i, impl_->cfg.output_configs[static_cast<std::size_t>(i)], impl_->cfg.format, impl_->mxl, impl_->library,
                                           impl_->node, impl_->cfg.font_dir, impl_->cfg.ram_clip_max_s,
                                           impl_->cfg.preroll_frames);
-        o->on_change = [this] { impl_->save_state(); };
         impl_->outputs.push_back(std::move(o));
     }
     impl_->load_state();
-    for (auto& o : impl_->outputs) o->start();
+    for (auto& o : impl_->outputs) {
+        // Only now: a half restored state must not replace the saved one.
+        o->on_change = [this] { impl_->save_state(); };
+        o->start();
+    }
     impl_->library.on_change = [this] {
         for (auto& o : impl_->outputs) o->library_changed();
     };
     impl_->library.start();
-    impl_->nmos.on_master = [this](const std::string& id, bool en) {
-        for (auto& o : impl_->outputs) o->set_master(id, en);
+    impl_->nmos.on_master = [this](const std::string& id, bool en, const std::string& client) {
+        for (auto& o : impl_->outputs) o->set_master(id, en, client + " (IS-05)");
+        impl_->refresh_nmos();
         impl_->save_state();  // the enable flags come back after a restart
     };
     impl_->refresh_nmos();
@@ -844,6 +982,8 @@ App::App(Config cfg) : impl_(new Impl(std::move(cfg))) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     });
+    if (!timing_trusted())
+        log_error("the host's TAI offset is " + std::to_string(host_tai_offset()) + " s, not 37: grain times are wrong, check the time service");
     log_info("web :" + std::to_string(impl_->cfg.web_port) + " nmos :" + std::to_string(impl_->cfg.nmos_port));
 }
 

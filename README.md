@@ -15,7 +15,7 @@ cd web && npm install && npm run build && cd ..
 
 Open `http://localhost:8130`.
 
-Container images are `ghcr.io/leeo86/mxl-test-player`. Pushes to `main` publish `nightly-dev` and `git-<sha7>`. A tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y` and `X`. `nightly-dev` is the only tag that moves. The workflow is `.github/workflows/container.yaml` and the image is `docker/Dockerfile` (uid 1000).
+Container images are `ghcr.io/leeo86/mxl-test-player`. Pushes to `main` publish `nightly-dev` and `git-<sha7>`. A tag `vX.Y.Z` publishes `X.Y.Z` after all tests of that commit have passed. `nightly-dev` is the only tag that moves. A tag must match the version in `CMakeLists.txt` and in the deployment example and needs its CHANGELOG section; the workflow then also creates the GitHub release with the image digest. The workflow is `.github/workflows/container.yaml` and the image is `docker/Dockerfile` (uid 1000).
 
 ```bash
 docker build -f docker/Dockerfile -t mxl-test-player .
@@ -23,15 +23,15 @@ docker build -f docker/Dockerfile -t mxl-test-player .
 
 ## Run on the platform
 
-The platform mounts `/Volumes/mxl`, sets uid 1000, and injects the pod IP as `NMOS_HOST_ADDRESS`. Use the pod network. Set `NMOS_SEED`, `NMOS_LABEL`, `NMOS_TAGS`, the registry and the Query API (registration port + 1), `MXL_OUTPUT_DOMAIN_DIR`, `MXL_CLEANUP_ON_EXIT=true` and a writable `/config`. `deploy/k8s/deployment.yaml` is an example. `production-up` waits for `/readyz`, which stays 503 until the Query API lists this node.
+The platform mounts `/Volumes/mxl`, sets uid 1000, and injects the pod IP as `NMOS_HOST_ADDRESS`. Use the pod network. Set `NMOS_SEED`, `NMOS_LABEL`, `NMOS_TAGS`, the registry and the Query API (registration port + 1), `MXL_OUTPUT_DOMAIN_DIR`, `MXL_CLEANUP_ON_EXIT=true` and a writable `/config`. `deploy/k8s/deployment.yaml` is an example. `/readyz` stays 503 until the registry has accepted this node.
 
 ## Settings
 
-Precedence is environment, then the JSON file (`--config`, else `PLAYER_CONFIG`, else `$CONFIG_DIR/player.json`), then the defaults. Unknown variables are ignored. Invalid values exit 78. A port that cannot be bound exits 75. SIGTERM exits 143. A clean stop exits 0.
+Precedence is environment, then the JSON file (`--config`, else `PLAYER_CONFIG`, else `$CONFIG_DIR/player.json`), then the defaults. Unknown variables are ignored. Invalid values exit 78. Yes/no settings take `true/false`, `1/0`, `yes/no` and `on/off` in any case. A port that cannot be bound exits 75. SIGTERM exits 143. A clean stop exits 0.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `CONFIG_DIR` | `/config` | Only directory the process writes for its own state |
+| `CONFIG_DIR` | `/config` | Only directory the process writes for its own state. `STATE_DIR` is a second name for it; both set to different values exit 78 |
 | `PLAYER_CONFIG` | `$CONFIG_DIR/player.json` | Config file path. Alias of `--config` |
 | `PLAYER_STATE` | `$CONFIG_DIR/state.json` | Alias of the state file path |
 | `PLAYER_FORMAT` | `1080p50` | Platform format (`1080i25` and `1080i29.97` are top field first; `1080i25bff` and `1080i29.97bff` bottom field first) |
@@ -50,9 +50,9 @@ Precedence is environment, then the JSON file (`--config`, else `PLAYER_CONFIG`,
 | `PLAYER_SPRITE_MAX_PX` | `512` | Moving-box sprite size (an animation's sprite frames) |
 | `MXL_DOMAIN_SCAN_PATH` | `/Volumes/mxl` | Parent of domain directories. No inputs are scanned |
 | `MXL_OUTPUT_DOMAIN_DIR` | `<scan>/player-<seed>` | This function's domain. Created if missing |
-| `MXL_OUTPUT_DOMAIN_ID` | UUIDv5(seed, `domain`) | Used when the domain is created; a different existing id is logged and kept |
+| `MXL_OUTPUT_DOMAIN_ID` | UUIDv5(seed, `domain`) | Used when the domain is created. When it is set and an existing `domain_def.json` has another id (capital letters do not matter), the player exits 78 and writes nothing there; when it is not set, the existing id is logged and kept |
 | `MXL_HISTORY_DURATION_NS` | `1000000000` | Written into `options.json` only when that file is created |
-| `MXL_CLEANUP_ON_EXIT` | `false` | Remove only this domain on shutdown |
+| `MXL_CLEANUP_ON_EXIT` | `false` | Remove only this domain on shutdown. It stays while another process writes a flow in it (rolling update) |
 | `NMOS_REGISTRY_ADDRESS` | empty | Registration API host. Empty disables registration |
 | `NMOS_REGISTRY_PORT` | `3210` | Registration API port |
 | `NMOS_QUERY_ADDRESS` | registry address | Query API host |
@@ -76,7 +76,7 @@ Precedence is environment, then the JSON file (`--config`, else `PLAYER_CONFIG`,
 | --- | --- |
 | 0 | Clean stop (SIGINT) |
 | 75 | The web or NMOS port could not be bound, or the MXL domain could not be opened |
-| 78 | Invalid configuration, including a bad address, `NMOS_DNS_SD=true`, or a `domain_def.json` without an id |
+| 78 | Invalid configuration, including a bad address, `NMOS_DNS_SD=true`, a `domain_def.json` without an id, or with another id than `MXL_OUTPUT_DOMAIN_ID` |
 | 143 | SIGTERM after cleanup, or cleanup that exceeded `SHUTDOWN_TIMEOUT_S` |
 
 ## API
@@ -101,15 +101,31 @@ Precedence is environment, then the JSON file (`--config`, else `PLAYER_CONFIG`,
 
 Fire a clip with `PUT /api/v1/outputs/{id}/source` (`{"type": "video", "item_id": "<id>"}`, or `still`, `pattern`, `playlist`) and `POST /api/v1/outputs/{id}/transport` (`{"action": "restart"}`). An animated GIF or APNG (`sprite` item) plays the same way, as a loop with its alpha (`v210a` or `fill_key`); in a playlist set through the API its entry needs `frames` = the item's `clip_frames` for the output's format. It is converted per format into raw frames: about 8 MB of library disk per GIF frame and format at 1080 lines (33 MB at 2160). The `transparent` pattern is black at alpha 0, for a keyed output of burn-ins only. An output that feeds a keyer with graphics should set `idle_key: transparent` (patterns, videos and stop carry the idle key; an item with alpha that is not ready is transparent).
 
-`GET /api/v1/config/export` is one JSON document (`version`, informational `deployment`, and `state`). There are no secrets to omit. `POST /api/v1/config/import` restores outputs, presets and playlists. It does not change ports, the registry or the seed. `GET /api/v1/config` remains the live view.
+`GET /api/v1/config/export` is one JSON document (`version`, informational `deployment`, and `state`). There are no secrets to omit. `POST /api/v1/config/import` restores outputs, presets and playlists, as a restart does. It does not change ports, the registry or the seed. `GET /api/v1/config` remains the live view.
 
 `GET /api/v1/config` also lists every setting with its effective value and origin (`environment`, `file`, `argument` for `--config`, `default`). `GET /api/v1/info` has the version and the MXL revision.
 
 The web UI (tabs Outputs, Source, Burn-ins, Library, Patterns, Playlists, NMOS, Status, Settings) uses only this API.
 
-Widgets: operator screens can frame one output's transport. `GET /widgets` lists them as `[{id, title, params, min_size, version}]` (`params` is a JSON schema of the query). `GET /widget/transport?output=<n>` (1 is Out 1; `min_size` 420×160) shows the output's label, format, state and what it plays, with Play/Pause/Stop, Restart, Step, Loop and the position (click to seek a video). The page uses the player's own API and posts `widget-ready` and `widget-size` to its parent. Only the pages that `WIDGET_FRAME_ANCESTORS` names may frame it; on the platform set it to `'self' https://designer.<fqdn>`. `cd web && PLAYER_API=http://<player>:8130 npm run dev` runs it against a running player.
+Widgets: operator screens can frame one output's transport. `GET /widgets` lists them as `[{id, title, params, min_size, version}]` (`params` is a JSON schema of the query). `GET /widget/transport?output=<n>` (1 is Out 1; `min_size` 420×160) shows the output's label, format, state and what it plays, with Play/Pause/Stop, Restart, Step, Loop and the position (click to seek a video). The page uses the player's own API and posts `widget-ready` and `widget-size` to its parent. Only the pages that `WIDGET_FRAME_ANCESTORS` names may frame it; for example `'self' https://screens.example.com`. `cd web && PLAYER_API=http://<player>:8130 npm run dev` runs it against a running player.
 
-`/readyz` is 200 when the process is serving and, if a registry is configured, `GET /x-nmos/query/v1.3/nodes/{id}` on the Query API returns 200.
+`master_enable: false` of a sender (IS-05, `master_video` and so on in the API, or the NMOS tab) stops writing its flow and removes it from the MXL domain. `true` brings back the same flow id. The other senders and the preview go on, the NMOS resources stay, and the state is kept over a restart.
+
+`/livez` is 200 while the process works. It is 503 when the writer thread of an output has not moved for 10 s; the body and the log name it. A registry, a client or a library volume that does not answer does not cause it.
+
+`/readyz` is 200 when the process is serving, the flow of every sender that is on is in the MXL domain and, if a registry is configured, the registry has accepted this node once since the start. Otherwise it is 503 and the body has a `reason`. The body is JSON: `{"status": "ok", "nmos_registered": true, "timing_trusted": true}`. A registry that is lost later does not change the code, only `nmos_registered` (also a metric).
+
+`DELETE /api/v1/library/{id}` answers 409 while the item is on air: an output plays or holds it, has it in its playlist, or shows it as a moving box.
+
+An upload is refused with 413 when it has more bytes than announced, 400 when it is not complete, and 507 when the library volume is full.
+
+## State
+
+`$CONFIG_DIR/state.json` holds per output the source, transport, burn-ins, sender enables and output settings (key mode, ANC, timecode source, drop frame, `atc`, loop, pause audio, idle key), and all presets and playlists. After a restart all of it comes back: an output that played goes on playing from the start of its clip, a paused or stopped one stays so, and a sender that is off stays off. `$CONFIG_DIR/nmos_seed` exists only without `NMOS_SEED`. The files are written whole or not at all, also on a full volume. A state file that cannot be read is kept as `state.json.invalid` and the player starts without it. An import replaces what the document contains; a wrong document is refused as a whole (400). Label, format and audio channels always come from the settings: a change in the UI lasts until the restart. For the other output settings the state wins over `outputs` in the configuration file; to use the file again, delete `state.json` while the player is stopped.
+
+## Metrics
+
+All names start with `mxl_test_player_`. Per output: `output_state` (0 stop, 1 play, 2 pause), `grains_written_total`, `underruns_total`, `loops_total`, `decode_ahead_frames`, `stream_missed_total`, `ram_clip_bytes`, `source_info`, `sender_enabled` (0 or 1; labels `output` and `sender`: `video`, `audio`, `data`, `key`). For the process: `ram_budget_used_bytes`, `conversion_jobs`, `conversion_duration_seconds` (histogram, since the start), `library_items`, `library_bytes`, `upload_bytes_total` (received since the start), `nmos_registered`, `timing_trusted`, `build_info`.
 
 ## Tests
 
@@ -118,8 +134,19 @@ Widgets: operator screens can frame one output's transport. `GET /widgets` lists
 python3 tests/integration/lifecycle.py
 python3 tests/integration/play_loop.py
 python3 tests/integration/keying.py [--shots DIR]
+python3 tests/integration/flows.py
+python3 tests/integration/contract.py
+python3 tests/integration/senders.py
+python3 tests/integration/restart.py
 ```
 
 `keying.py` reads the MXL grains back with `build/player_grain_dump <domain> <flow id> <index|-N> <file>` (a lab tool built with the tests) and checks the alpha and key values.
 
-See `IMPLEMENTATION_PLAN.md` for the G1–G14 audit and `deploy/` for Compose, Kubernetes and Grafana.
+`docs/contract-conformance.md` lists the requirements of the media function contract and how the player meets them. See `IMPLEMENTATION_PLAN.md` for the G1–G14 audit and `deploy/` for Compose, Kubernetes and Grafana.
+
+## Licence
+
+- **The source code in this repository is MIT** (`LICENSE`), except for the third-party files in `third_party/` and `assets/fonts/`, which keep their own licences.
+- **The container image is not only MIT.** It ships Ubuntu's build of FFmpeg, which is under the GPL (version 2 or later), and the player in it is linked with that FFmpeg. The player binary in the image is therefore distributed under the GPL, version 3, as a whole. Who passes the image on has to follow the GPL.
+
+`THIRD_PARTY_LICENSES.md` lists every part of the image with its licence and source. `tools/third_party_licenses.py <image>` writes it.

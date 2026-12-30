@@ -8,10 +8,13 @@
 #include <unistd.h>
 
 namespace {
-mtp::App* g_app = nullptr;
+mtp::App* volatile g_app = nullptr;
+volatile std::sig_atomic_t g_stop_code = -1;  // a signal during the start
 
 void on_signal(int sig) {
-    if (g_app) g_app->request_stop(sig == SIGTERM ? 143 : 0);
+    const int code = sig == SIGTERM ? 143 : 0;
+    if (g_app) g_app->request_stop(code);
+    else g_stop_code = code;
 }
 }  // namespace
 
@@ -43,11 +46,13 @@ int main(int argc, char** argv) {
         mtp::log_error(ex.what());
         return 78;
     }
+    // Before the start: a stop while it opens the flows or reads the library must clean up too.
+    std::signal(SIGTERM, on_signal);
+    std::signal(SIGINT, on_signal);
     try {
         mtp::App app(std::move(cfg));
         g_app = &app;
-        std::signal(SIGTERM, on_signal);
-        std::signal(SIGINT, on_signal);
+        if (g_stop_code >= 0) app.request_stop(g_stop_code);
         const int code = app.run();
         g_app = nullptr;
         return code;

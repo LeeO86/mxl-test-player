@@ -56,8 +56,8 @@ function registration() {
         <p class="note" style="margin-top: 0">
           The player has senders only (transport <code>urn:x-nmos:transport:mxl</code>). Each output is a group <code>&lt;label&gt;:Video</code>,
           <code>:Audio</code>, <code>:Data</code> and <code>:Key</code>. A controller routes a receiver to a sender's <code>mxl_domain_id</code> and
-          <code>mxl_flow_id</code>. Switching a sender off (IS-05 <code>master_enable</code>) stops writing its flow: a quick way to test a receiver's
-          missing-signal handling. The setting is kept across a restart.
+          <code>mxl_flow_id</code>. Switching a sender off (IS-05 <code>master_enable</code>) stops writing its flow and removes it from the MXL domain: a quick way to test a
+          receiver's missing-signal handling. The other senders go on, and switched on again the flow has the same id. The setting is kept across a restart.
         </p>
       </div>
     </div>
@@ -77,7 +77,7 @@ function registration() {
               <td><code>{{ o[`${r.key}_sender_id`] }}</code></td>
               <td><code>{{ o[`${r.key}_flow_id`] }}</code></td>
               <td class="nowrap">
-                <Pill :text="o[`master_${r.key}`] === false ? 'off' : 'on'" :kind="o[`master_${r.key}`] === false ? 'warn' : 'ok'" />
+                <Pill :text="o[`master_${r.key}`] === false ? 'off by NMOS' : 'on'" :kind="o[`master_${r.key}`] === false ? 'warn' : 'ok'" />
                 <button class="btn small secondary" style="margin-left: 0.4rem" @click="patchOutput(o.index, { [`master_${r.key}`]: o[`master_${r.key}`] === false })">
                   {{ o[`master_${r.key}`] === false ? "Enable" : "Disable" }}
                 </button>

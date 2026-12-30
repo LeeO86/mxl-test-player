@@ -1,8 +1,11 @@
 name: ci
 
+# container.yaml calls it for a version tag.
 on:
   push:
+    branches: ["**"]
   pull_request:
+  workflow_call:
 
 jobs:
   build:
@@ -30,4 +33,8 @@ jobs:
           python3 tests/integration/stale_sender.py
           python3 tests/integration/keying.py
           python3 tests/integration/slow_ui.py
+          python3 tests/integration/flows.py
+          python3 tests/integration/contract.py
+          python3 tests/integration/senders.py
+          python3 tests/integration/restart.py
           python3 tests/integration/convert_progress.py

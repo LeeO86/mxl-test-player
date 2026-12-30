@@ -27,8 +27,13 @@ spec:
         supplementalGroups: [1000]
       containers:
         - name: player
-          image: ghcr.io/leeo86/mxl-test-player:1.3.4
+          image: ghcr.io/leeo86/mxl-test-player:1.5.0
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           ports:
             - name: web
               containerPort: 8130
@@ -58,7 +63,7 @@ spec:
             - name: NMOS_LABEL
               value: Demo player
             - name: NMOS_TAGS
-              value: '{"urn:x-srf:production":["demo"],"urn:x-srf:function":["player"]}'
+              value: '{"urn:x-example:production":["demo"],"urn:x-example:function":["player"]}'
             - name: NMOS_REGISTRY_ADDRESS
               value: nmos-registry.mxl.svc.cluster.local
             - name: NMOS_REGISTRY_PORT

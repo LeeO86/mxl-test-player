@@ -1,5 +1,4 @@
-# Lab demo on the pod (bridge) network. The registry is the platform's image
-# (mxl-poc-platform versions.yml) with registry.json. Query API is registration port + 1. The player announces
+# Demo on a bridge network. The registry runs with registry.json. Query API is registration port + 1. The player announces
 # the first non-loopback IPv4 inside the container unless NMOS_HOST_ADDRESS
 # is set to that address.
 services:
@@ -16,7 +15,7 @@ services:
       - "3211:3211"
 
   player:
-    image: ghcr.io/leeo86/mxl-test-player:1.3.4
+    image: ghcr.io/leeo86/mxl-test-player:1.5.0
     build:
       context: ..
       dockerfile: docker/Dockerfile

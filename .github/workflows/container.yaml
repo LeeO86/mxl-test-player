@@ -16,13 +16,37 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # A tag gets an image only after all unit and integration tests of its commit, also when the run is
+  # started by hand on the tag.
+  test:
+    if: startsWith(github.ref, 'refs/tags/')
+    uses: ./.github/workflows/ci.yml
+
   build-and-push:
+    needs: test
+    if: ${{ !cancelled() && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check a version tag
+        # The tag must be vX.Y.Z, the version the binary reports and the one in the example that is attached to
+        # the release, and the CHANGELOG must have its section ("## X.Y.Z (date)").
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::the tag $GITHUB_REF_NAME is not vX.Y.Z"; exit 1; }
+          version="${GITHUB_REF_NAME#v}"
+          cmake="$(sed -n 's/^project(mxl-test-player VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)"
+          if [[ "$version" != "$cmake" ]]; then echo "::error file=CMakeLists.txt::tag v$version, but the version is $cmake"; exit 1; fi
+          grep -qF "## $version (" CHANGELOG.md || { echo "::error file=CHANGELOG.md::no section '## $version (date)'"; exit 1; }
+          for file in deploy/k8s/deployment.yaml deploy/docker-compose.yml; do
+            grep -qE "image: ghcr.io/leeo86/mxl-test-player:${version//./\\.}$" "$file" || { echo "::error file=$file::the image is not $version"; exit 1; }
+          done
 
       - uses: docker/setup-buildx-action@v3
 
@@ -33,16 +57,27 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Never replace a published version
+        # Goes on only when the registry says that there is no such image; any other error stops here.
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          image="${REGISTRY}/${IMAGE_NAME,,}:${GITHUB_REF_NAME#v}"
+          if answer="$(docker buildx imagetools inspect "$image" 2>&1)"; then
+            echo "::error::$image already exists; tag a new version instead"
+            exit 1
+          elif [[ "$answer" != *"$image: not found"* ]]; then
+            echo "::error::cannot tell if $image exists: $answer"
+            exit 1
+          fi
+
       - id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           # main and manual runs: nightly-dev (the one moving tag) and git-<sha7>.
-          # vX.Y.Z tags: X.Y.Z, X.Y and X. Those tags are never moved.
+          # vX.Y.Z tags: only X.Y.Z, which is never moved.
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
             type=raw,value=nightly-dev,enable=${{ !startsWith(github.ref, 'refs/tags/') }}
             type=sha,prefix=git-,format=short,enable=${{ !startsWith(github.ref, 'refs/tags/') }}
           flavor: |
@@ -52,10 +87,11 @@ jobs:
             org.opencontainers.image.description=MXL test and demo source
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.licenses=MIT AND Apache-2.0 AND GPL-2.0-or-later
             io.dmf.mxl.revision=218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7
 
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: docker/Dockerfile
@@ -64,3 +100,27 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-and-push
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Release notes from CHANGELOG.md
+        env:
+          DIGEST: ${{ needs.build-and-push.outputs.digest }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          image="${REGISTRY}/${IMAGE_NAME,,}"
+          awk -v head="## $version (" 'index($0, head) == 1 { on = 1; next } on && /^## / { exit } on { print }' CHANGELOG.md > notes.md
+          printf '\n## Image\n\n```\n%s:%s\n%s@%s\n```\n' "$image" "$version" "$image" "$DIGEST" >> notes.md
+          echo "$image@$DIGEST" > image-digest.txt
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md image-digest.txt deploy/k8s/deployment.yaml deploy/docker-compose.yml

@@ -15,7 +15,6 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
-#include <random>
 #include <sstream>
 
 namespace mtp {
@@ -31,7 +30,7 @@ std::string ext_of(const std::string& path) {
 }
 
 json probe_json(const std::string& path) {
-    auto r = run_process({"ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path});
+    auto r = run_process({"ffprobe", "-v", "error", "-format_whitelist", library_formats(), "-print_format", "json", "-show_format", "-show_streams", path});
     if (r.code != 0) return json::object();
     try {
         return json::parse(r.output);
@@ -68,26 +67,9 @@ LibraryItem item_from_json(const json& el) {
 // the new one, never a part of one, and a file that cannot be written leaves the old one as it
 // was. A failure is logged (it was silent before 1.3.1).
 bool write_json_atomic(const fs::path& path, const json& j) {
-    // Unique per write: two processes on one library (an old and a new pod) never share it.
-    const auto tmp = fs::path(path.string() + ".tmp-" + std::to_string(std::random_device{}()));
-    std::error_code ec;
-    {
-        std::ofstream out(tmp, std::ios::trunc);
-        out << j.dump(2, ' ', false, json::error_handler_t::replace);  // invalid UTF-8 does not throw
-        out.close();
-        if (!out) {
-            log_error("library: cannot write " + tmp.string() + "; " + path.filename().string() + " is not updated");
-            fs::remove(tmp, ec);
-            return false;
-        }
-    }
-    fs::rename(tmp, path, ec);
-    if (ec) {
-        log_error("library: cannot replace " + path.string() + " (" + ec.message() + ")");
-        fs::remove(tmp, ec);
-        return false;
-    }
-    return true;
+    const auto error = write_file_atomic(path.string(), j.dump(2, ' ', false, json::error_handler_t::replace));  // invalid UTF-8 does not throw
+    if (!error.empty()) log_error("library: " + error + "; " + path.filename().string() + " is not updated");
+    return error.empty();
 }
 
 std::uint64_t dir_bytes(const fs::path& p) {
@@ -415,13 +397,17 @@ bool Library::reconvert(const std::string& id, const nlohmann::json& options, co
     return false;
 }
 
-bool Library::remove(const std::string& id, std::string& error) {
+bool Library::remove(const std::string& id, std::string& error, const std::function<std::string()>& refuse) {
     std::lock_guard lock(mu_);
     for (auto it = items_.begin(); it != items_.end(); ++it) {
         if (it->id != id) continue;
         if (it->in_use) {
             error = "item is in use";
             return false;
+        }
+        if (refuse) {
+            error = refuse();
+            if (!error.empty()) return false;
         }
         std::error_code ec;
         // item.json first: a folder that is not removed completely is not restored at the next start.
@@ -480,6 +466,11 @@ void Library::ensure_format(const std::string& id, const VideoFormat& format) {
 std::vector<ConvertJob> Library::jobs() const {
     std::lock_guard lock(mu_);
     return jobs_;
+}
+
+ConversionDurations Library::conversion_durations() const {
+    std::lock_guard lock(mu_);
+    return durations_;
 }
 
 std::uint64_t Library::total_bytes() const {
@@ -565,6 +556,9 @@ void Library::worker() {
                     j.duration_s = secs;
                 }
             }
+            ++durations_.count;
+            durations_.sum += secs;
+            for (std::size_t k = 0; k < durations_.bounds.size(); ++k) durations_.counts[k] += secs <= durations_.bounds[k];
             save_index();
             bytes_ = dir_bytes(cfg_.library_dir);
         }
@@ -795,8 +789,8 @@ bool Library::convert_one(LibraryItem& item, const VideoFormat& format, ConvertJ
         // The video takes nearly all of the time: it fills the job's progress up to 90 %, from
         // ffmpeg's -progress report (every 0.5 s) against the source's duration.
         const double duration_s = item.original.value("duration", 0.0);
-        auto pr = run_process({"ffmpeg", "-hide_banner", "-nostats", "-progress", "pipe:1", "-y", "-threads", threads, "-i", original.string(),
-                               "-an", "-vf", vf, "-filter_threads", threads, "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le",
+        auto pr = run_process({"ffmpeg", "-hide_banner", "-nostats", "-progress", "pipe:1", "-y", "-threads", threads, "-format_whitelist",
+                               library_formats(), "-i", original.string(), "-an", "-vf", vf, "-filter_threads", threads, "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le",
                                "-threads", threads, video_only.string()},
                               [&](std::string_view line) {
                                   const double t = ffmpeg_out_time_s(line);
@@ -813,7 +807,7 @@ bool Library::convert_one(LibraryItem& item, const VideoFormat& format, ConvertJ
         std::string af = "aresample=48000";
         if (item.loudness) af = "loudnorm=I=-23:TP=-1.5:LRA=11," + af;
         const auto raw = dir / "audio.f32le";
-        auto ar = run_process({"ffmpeg", "-hide_banner", "-y", "-i", original.string(), "-vn", "-af", af, "-f", "f32le", "-ac",
+        auto ar = run_process({"ffmpeg", "-hide_banner", "-y", "-format_whitelist", library_formats(), "-i", original.string(), "-vn", "-af", af, "-f", "f32le", "-ac",
                                std::to_string(std::max(1, item.original.value("audio_channels", 0) == 0 ? 1 : item.original.value("audio_channels", 1))),
                                raw.string()});
         std::vector<float> src_audio;

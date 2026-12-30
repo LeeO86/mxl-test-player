@@ -225,8 +225,8 @@ const dirtyField = (k) => (k in setupChanges.value ? "dirty" : "");
           {{ newIds ? "The flows get new ids (the senders keep theirs): receivers must be routed again." : "The flows are opened again (same ids)." }}
         </div>
         <p class="note">
-          These apply at once. After a restart the output settings come from the configuration file again; the source, transport, burn-ins and
-          sender enables are kept.
+          These apply at once. After a restart the label, the format and the audio channels come from the deployment again; everything else is
+          kept, and an output that played goes on playing.
         </p>
         <div class="actions">
           <button class="btn secondary" :disabled="!setupDirty" @click="revertDraft('setup', o.index, setupOf(o))">Revert</button>

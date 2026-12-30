@@ -125,7 +125,8 @@ overlays beyond §5.4, scheduling by time of day.
   wrong field order or wrong deinterlacing is immediately visible.
 - **A/V sync pattern**: a white flash (full frame or marker) exactly on the frames
   where the audio carries a beep (§5.2), once per second by default; offset
-  measurable in frames and ms.
+  measurable in frames and ms. Both count from the grain index (TAI), so all outputs
+  of one format flash at the same time, whenever the pattern was selected.
 - Patterns are generated at the output format natively (no scaling) and cached
   per format. A pattern that does not move is rendered by the output's loader thread
   when it is selected (1.3.0), never by the real-time writer; moving patterns are
@@ -214,7 +215,8 @@ video, still, playlist):
   upload; optional import from a server directory (`PLAYER_IMPORT_DIR`, watched).
 - Accepted inputs: anything FFmpeg can demux/decode (MOV, MP4, MXF, TS, MKV,
   ProRes, DNxHD/HR, H.264, HEVC, …), still images (PNG, JPEG, TIFF, WebP; alpha kept,
-  §7.2) and animated images (GIF, APNG; §5.6, §6.2). Each item is typed at upload:
+  §7.2) and animated images (GIF, APNG; §5.6, §6.2). A playlist (HLS, DASH, concat) is
+  not converted. Each item is typed at upload:
   `video`, `still`, or `sprite` (an animated image, also a single-frame GIF). Animated
   WebP needs an FFmpeg that decodes it (FFmpeg 8); the image's FFmpeg does not.
 - Per item metadata: name, tags, original file info (codec, raster, rate, scan,
@@ -326,8 +328,10 @@ is kept (configurable retention) so changing the platform format later is possib
   RAM clip mode, frame-accurate to the nearest mezzanine frame).
 - **Playlists**: ordered items with per-entry loop count (1..n or infinite for the
   last), cut transitions in v1; next item preloaded so the cut is frame-accurate.
-- **Start on boot**: each output remembers its source and transport state and
-  resumes after restart (state file under `/config`).
+- **Start on boot**: each output remembers its source, transport state, burn-ins, sender enables
+  and output settings (key mode, ANC, timecode source, drop frame, `atc`, loop, pause audio, idle
+  key) and resumes after a restart (state file under `/config`): one that played goes on playing from
+  the start of its clip. The label, the format and the audio channels come from the settings.
 - **Gapless loop**: the next loop starts on the grain directly after the last frame;
   decode-ahead keeps at least `PLAYER_PREROLL_FRAMES` (default 25) ready.
 
@@ -399,13 +403,24 @@ is kept (configurable retention) so changing the platform format later is possib
   of name to string array) is added to the node and the device.
 - Senders write into the player's own domain only. `domain_def.json` and
   `options.json` are written when the directory is created and are not rewritten
-  on later starts. A different id already in `domain_def.json` is logged
-  (`domain_id_mismatch`) and kept, not overwritten; NMOS announces that id.
+  on later starts. When `MXL_OUTPUT_DOMAIN_ID` is set and `domain_def.json` already has another
+  id (compared without case), the start ends with 78 and nothing is written there. Without that setting the other id is logged
+  (`domain_id_mismatch`) and kept, not overwritten; NMOS announces that id. The player then
+  writes its flows there, but runs no MXL clean-up at start and does not remove the directory
+  at stop, nor when another domain is inside it.
+- A flow, or the whole domain, that is removed from outside is created again with the same
+  ids within about half a second (checked every 500 ms).
 - There are no receivers. IS-05 applies to senders: a staged PATCH with
-  `master_enable` and `activate_immediate` starts or stops that flow.
-  `master_enable: false` stops writing. The active enable flags are restored
-  from the state file after a restart.
-- Active IS-05 transport parameters are `mxl_domain_id` and `mxl_flow_id`.
+  `master_enable` and `activate_immediate` starts or stops that flow; without an activation it
+  is only staged. A PATCH that cannot be applied (another flow or domain id, a wrong type, an
+  unknown property) gets 400 and a scheduled activation 501, and nothing of it is taken.
+  `master_enable: false` stops writing and releases the MXL writer, which removes the flow from
+  the domain; `true` makes the flow again with the same id. Both run beside the writer thread, so the
+  other flows of the output have no gap. The IS-04 resources stay, with `subscription.active` false.
+  A flow whose sender is off is not missing for `/readyz` and is not made again. The active enable
+  flags are restored from the state file before the outputs start.
+- Active IS-05 transport parameters are `mxl_domain_id` and `mxl_flow_id`. `"auto"` and `null`
+  in a PATCH are the sender's own ids.
 - A format change of an output mints new flow IDs and updates IS-04 Flows and the
   senders' active params; source changes (pattern ↔ file) do **not** change flows.
 - Sender and Source ids depend only on the seed, the output and the role
@@ -414,7 +429,8 @@ is kept (configurable retention) so changing the platform format later is possib
   and IS-05 `mxl_flow_id` move to the new flow, and the old Flow is DELETEd from
   the registry (senders first, then flows, then sources). An output that drops
   its ANC or key flow DELETEs that sender, flow and source. The registry is
-  updated at once, not at the next 5 s heartbeat. Releasing the old MXL writer
+  updated at once, not at the next 5 s heartbeat. Between changes only heartbeats are sent,
+  and the versions stay the same; a 404 to a heartbeat registers everything again. Releasing the old MXL writer
   removes the old flow from the own domain. After a run that ended without the
   node DELETE, the next start reads the device's resources from the Query API
   and DELETEs the ones it no longer offers.
@@ -436,7 +452,8 @@ is kept (configurable retention) so changing the platform format later is possib
   source, transport buttons, loop toggle, progress bar and remaining time, audio
   meters (WebSocket), burn-in toggles, source picker (patterns, library, playlists).
 - **Library**: upload, conversion queue with progress, item list with thumbnails,
-  metadata, tags, filter/search, re-convert, delete (refused while in use).
+  metadata, tags, filter/search, re-convert, delete (409 while an output plays or holds the item, has it
+  in its playlist or shows it as a moving box).
 - **Patterns**: presets editor (video pattern + audio signal set + parameters).
 - **Burn-ins** panel per output (on the output card): toggles for the standard
   burn-ins, a list of text layers with inline editing, and the moving box controls
@@ -457,11 +474,17 @@ is kept (configurable retention) so changing the platform format later is possib
   newest grain; `/api/v1/nmos` with label, device id, address and registration state.
 - `GET /api/v1/config/export` returns version 1 JSON: informational deployment
   fields plus operator state (outputs, presets, playlists). There are no secrets.
-  `POST /api/v1/config/import` restores that operator state. It does not change
+  `POST /api/v1/config/import` restores that operator state; one with a wrong type or an unknown word
+  (key mode, timecode source and type, pause audio, idle key) is refused whole with 400. It does not change
   ports, the registry, or the seed.
-- `/livez` is 200 while the process is running. `/readyz` is 200 when the
-  process is serving and, if `NMOS_REGISTRY_ADDRESS` is set, the Query API lists
-  this node. Otherwise `/readyz` is 503.
+- `/livez` is 200 while the process works, and 503 when the writer thread of an output has not moved for
+  10 s (body and log name it). The writer never reads the library volume, so a volume that hangs does
+  not cause it. `/readyz` is 200 when the
+  process is serving, the flow of every sender that is on is in the domain and, if `NMOS_REGISTRY_ADDRESS` is
+  set, the Registration API has accepted this node at least once since the start. Otherwise it is
+  503 with a `reason`. A registry that is lost later does not change the code; the body has
+  `"nmos_registered": false` and the metric `nmos_registered` is 0. `timing_trusted` is false when
+  the host clock does not know the TAI offset (37 s).
 - Unauthenticated by design (lab network). Upload size limit configurable
   (default 20 GB); the platform ingress must allow it.
 
@@ -505,7 +528,7 @@ Configuration (env > file > default; invalid exits 78):
 | `PLAYER_CONVERT_THREADS` | 2 (1.3.2; ffmpeg runs at nice 10) |
 | `PLAYER_RAM_CLIP_MAX_S` / `PLAYER_RAM_BUDGET_MB` | 20 / 4096 |
 | `PLAYER_PREROLL_FRAMES` | 25 |
-| `CONFIG_DIR` | `/config` (state, presets and playlists live here) |
+| `CONFIG_DIR` | `/config` (state, presets and playlists live here). Second name: `STATE_DIR` |
 | `PLAYER_CONFIG` | `<CONFIG_DIR>/player.json` (alias; `--config` wins) |
 | `PLAYER_STATE` | `<CONFIG_DIR>/state.json` (alias of the state file path) |
 | `MXL_DOMAIN_SCAN_PATH` | `/Volumes/mxl` (parent of the default output domain; this player has no input flows to scan) |
@@ -527,11 +550,11 @@ Configuration (env > file > default; invalid exits 78):
 Unknown environment variables are ignored. A port that cannot be bound exits 75.
 SIGTERM stops ffmpeg children immediately, releases MXL writers, DELETEs the
 node from the registry, and with `MXL_CLEANUP_ON_EXIT=true` removes only this
-output domain, then exits 143. The work is bounded by `SHUTDOWN_TIMEOUT_S`.
+output domain (not while another process writes a flow in it), then exits 143. The work is bounded by `SHUTDOWN_TIMEOUT_S`.
 Operator state is only under `CONFIG_DIR`. Nothing secret is logged or exported.
 
 Metrics (prefix `mxl_test_player_`): `output_state`, `grains_written_total`,
-`underruns_total`, `loops_total`, `source_info` (info gauge), `decode_ahead_frames`,
+`underruns_total`, `loops_total`, `source_info` (info gauge), `sender_enabled` (by output and sender), `decode_ahead_frames`,
 `stream_missed_total` (1.3.3, grains of a streamed video whose frame was not decoded in time),
 `ram_clip_bytes`, `ram_budget_used_bytes` (1.3.0, the process-wide budget), `conversion_jobs` (by state), `conversion_duration_seconds`
 (histogram), `library_items`, `library_bytes`, `upload_bytes_total`.
@@ -541,7 +564,7 @@ Deployment: pod network; MXL root `hostPath`; library on a PVC (or hostPath) siz
 for the media (documented); `/config` volume; uid 1000; CPU and memory requests
 documented per output count and format. Compose demo (registry, two player
 instances or one with two outputs, mxl-multiviewer and mxl-webrtc-monitor to view
-them) and Kubernetes Deployment that `mxl-poc-platform` can vendor. CI and image
+them) and Kubernetes Deployment that a platform can vendor. CI and image
 tags as the siblings (`ghcr.io/leeo86/mxl-test-player`), label
 `io.dmf.mxl.revision`. Exit codes 0, 75, 78, 143.
 

@@ -467,7 +467,10 @@ TEST_CASE("the library loses no item: a bad index entry, a stale or broken index
     {
         Library library(cfg);
         std::string err;
-        REQUIRE(library.remove(ids[3], err));
+        CHECK_FALSE(library.remove(ids[3], err, [] { return std::string("on air"); }));
+        CHECK(err == "on air");
+        CHECK(library.exists(ids[3]));
+        REQUIRE(library.remove(ids[3], err, [] { return std::string(); }));
     }
     {
         Library library(cfg);
@@ -939,6 +942,86 @@ TEST_CASE("cached still patterns match a fresh render") {
     CHECK(fnv1a64(buf.data(), buf.size()) != z0);
 }
 
+TEST_CASE("the sync beep signal beeps on the sync frame only") {
+    const auto prog = make_uniform_program(2, AudioSignal::SyncBeep, 1000, -18);
+    std::vector<float> audio(2 * 960, 1.f);
+    render_audio(prog, 960, 960, false, audio.data());
+    CHECK(std::all_of(audio.begin(), audio.end(), [](float v) { return v == 0.f; }));
+    render_audio(prog, 0, 960, true, audio.data());
+    CHECK(goertzel_amplitude(audio.data() + 960, 960, 1000.0, 48000.0) > 0.05);
+}
+
+TEST_CASE("a file that cannot be written leaves the old one") {
+    const auto dir = std::filesystem::temp_directory_path() / ("mtp-atomic-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    const auto path = (dir / "state.json").string();
+    CHECK(write_file_atomic(path, "one").empty());
+    CHECK(write_file_atomic(path, "two").empty());
+    std::string text;
+    std::ifstream(path) >> text;
+    CHECK(text == "two");
+    CHECK(std::distance(std::filesystem::directory_iterator(dir), {}) == 1);  // no temporary file left
+    CHECK_FALSE(write_file_atomic((dir / "missing" / "state.json").string(), "x").empty());
+    std::filesystem::remove(path);
+    std::filesystem::remove(dir);
+}
+
+TEST_CASE("clip audio has no gap at 59.94, over the loop and from field to field") {
+    const Rational rate{60000, 1001};
+    const std::int64_t frames = 100;
+    const auto total = samples_until_grain(frames, rate);
+    // A ramp per loop: every output sample says which clip sample it is.
+    std::vector<float> clip(total);
+    for (std::size_t i = 0; i < clip.size(); ++i) clip[i] = static_cast<float>(i + 1);
+    ClipAudio audio;
+    std::vector<float> out(801);
+    float last = 0;
+    int repeated = 0;
+    int other = 0;
+    for (std::uint64_t n = 0; n < 1000; ++n) {
+        const auto f = n % static_cast<std::uint64_t>(frames);
+        audio.push(&clip, static_cast<std::int64_t>(f), frames, clip.data() + samples_until_grain(f, rate), samples_in_grain(f, rate), 1);
+        const auto count = samples_in_grain(12345 + n, rate);  // the grains start elsewhere in the 800/801 pattern
+        audio.take(count, 1, out.data());
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (last > 0 && out[i] == last) ++repeated;
+            else if (last > 0 && out[i] != last + 1 && !(last == static_cast<float>(total) && out[i] == 1)) ++other;
+            last = out[i];
+        }
+    }
+    CHECK(other == 0);
+    CHECK(repeated <= 11);  // at most one per loop and one at the start
+    // The last frame of a clip that does not loop is held without its sound.
+    audio.push(&clip, 99, frames, clip.data(), 800, 1);
+    audio.take(800, 1, out.data());
+    audio.take(800, 1, out.data());
+    CHECK(out[799] == 0.f);
+}
+
+TEST_CASE("the first frame after a pause has its sound, also when it is the held one") {
+    const std::vector<float> samples(960, 0.5f);
+    std::vector<float> out(960);
+    ClipAudio audio;
+    audio.push(&samples, 7, 100, samples.data(), 960, 1);
+    audio.take(960, 1, out.data());
+    audio.pause();
+    audio.push(&samples, 7, 100, samples.data(), 960, 1);
+    audio.take(960, 1, out.data());
+    CHECK(out[0] == 0.5f);
+    CHECK(out[959] == 0.5f);
+}
+
+TEST_CASE("JSON nested deeper than 64 levels is refused") {
+    auto lists = [](int n) { return std::string(static_cast<std::size_t>(n), '[') + std::string(static_cast<std::size_t>(n), ']'); };
+    CHECK_FALSE(json_too_deep(lists(64)));
+    CHECK(json_too_deep(lists(65)));
+    CHECK(json_too_deep("{\"a\":" + lists(64) + "}"));
+    std::string flat = "[[]";
+    for (int i = 0; i < 1000; ++i) flat += ",[]";
+    CHECK_FALSE(json_too_deep(flat + "]"));  // side by side is no depth
+    CHECK_FALSE(json_too_deep("{\"a\":\"\\\"" + std::string(100, '[') + "\"}"));  // text is no depth
+}
+
 TEST_CASE("av sync flash lines up with beep sample index") {
     const Rational rate{50, 1};
     int flashes = 0;
@@ -1234,7 +1317,7 @@ TEST_CASE("platform settings, aliases and announce address") {
     const char* env[] = {"NMOS_SEED=sport-player",
                          "HOST_ID=should-not-win",
                          "NMOS_LABEL=Sport",
-                         "NMOS_TAGS={\"urn:x-srf:production\":[\"sport-sa\"],\"urn:x-srf:function\":[\"player1\"]}",
+                         "NMOS_TAGS={\"urn:x-example:production\":[\"sport\"],\"urn:x-example:function\":[\"player1\"]}",
                          "NMOS_REGISTRY_ADDRESS=10.0.0.5",
                          "NMOS_REGISTRY_PORT=4000",
                          "NMOS_HOST_ADDRESS=10.1.2.3",
@@ -1249,7 +1332,7 @@ TEST_CASE("platform settings, aliases and announce address") {
     auto cfg = load_config("", env);
     CHECK(cfg.nmos_seed == "sport-player");
     CHECK(cfg.nmos_label == "Sport");
-    CHECK(cfg.nmos_tags["urn:x-srf:production"][0] == "sport-sa");
+    CHECK(cfg.nmos_tags["urn:x-example:production"][0] == "sport");
     CHECK(cfg.nmos_query_address == "10.0.0.5");
     CHECK(cfg.nmos_query_port == 4001);
     CHECK(cfg.nmos_host_address == "10.1.2.3");
@@ -1451,7 +1534,50 @@ TEST_CASE("output domain is created once and not overwritten") {
     CHECK(ensure_output_domain(dir.string(), "22222222-2222-5222-8222-222222222222", 1000000000ull) ==
           "11111111-1111-5111-8111-111111111111");
     CHECK(std::filesystem::last_write_time(def) == first);
+    // With a configured id the domain belongs to someone else: an error, and nothing is written.
+    std::filesystem::remove(opt);
+    CHECK_THROWS_AS(ensure_output_domain(dir.string(), "22222222-2222-5222-8222-222222222222", 1000000000ull, true), ConfigError);
+    CHECK_FALSE(std::filesystem::exists(opt));
+    CHECK(std::filesystem::last_write_time(def) == first);
+    CHECK(ensure_output_domain(dir.string(), "11111111-1111-5111-8111-111111111111", 1000000000ull, true) ==
+          "11111111-1111-5111-8111-111111111111");
+    // The same id in capital letters is the same id.
+    std::ofstream(def) << R"({"id": "aaaaaaaa-1111-5111-8111-111111111111"})";
+    CHECK(ensure_output_domain(dir.string(), "AAAAAAAA-1111-5111-8111-111111111111", 1000000000ull, true) ==
+          "aaaaaaaa-1111-5111-8111-111111111111");
     std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("yes/no settings take the usual words in any case, and nothing else") {
+    const auto load = [](const std::string& cleanup) {
+        const auto value = "MXL_CLEANUP_ON_EXIT=" + cleanup;
+        const char* env[] = {"NMOS_SEED=unit", "NMOS_HOST_ADDRESS=10.1.2.3", value.c_str(), nullptr};
+        return load_config("/nonexistent/player.json", env).mxl_cleanup_on_exit;
+    };
+    for (const char* yes : {"true", "True", "TRUE", "1", "yes", "Yes", "on", "ON"}) CHECK(load(yes));
+    for (const char* no : {"false", "False", "0", "no", "NO", "off", "Off", ""}) CHECK_FALSE(load(no));
+    for (const char* wrong : {"maybe", "2", "tru", "enabled", " true"}) {
+        try {
+            load(wrong);
+            FAIL("taken: " << wrong);
+        } catch (const ConfigError& ex) {
+            CHECK(std::string(ex.what()).find("MXL_CLEANUP_ON_EXIT") != std::string::npos);
+        }
+    }
+    const auto path = std::filesystem::temp_directory_path() / "mtp-unit-bool.json";
+    std::ofstream(path) << R"({"mxl_cleanup_on_exit": "true"})";
+    const char* env[] = {"NMOS_SEED=unit", "NMOS_HOST_ADDRESS=10.1.2.3", nullptr};
+    CHECK_THROWS_AS(load_config(path.string(), env), ConfigError);
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("STATE_DIR is a second name of CONFIG_DIR") {
+    const char* one[] = {"NMOS_SEED=unit", "NMOS_HOST_ADDRESS=10.1.2.3", "STATE_DIR=/tmp/state", nullptr};
+    CHECK(load_config("", one).state_path == "/tmp/state/state.json");
+    const char* same[] = {"NMOS_SEED=unit", "NMOS_HOST_ADDRESS=10.1.2.3", "STATE_DIR=/tmp/state", "CONFIG_DIR=/tmp/state", nullptr};
+    CHECK(load_config("", same).config_dir == "/tmp/state");
+    const char* differ[] = {"NMOS_SEED=unit", "NMOS_HOST_ADDRESS=10.1.2.3", "STATE_DIR=/tmp/state", "CONFIG_DIR=/tmp/other", nullptr};
+    CHECK_THROWS_AS(load_config("", differ), ConfigError);
 }
 
 TEST_CASE("stop_children does not wait out a long job") {
@@ -1644,4 +1770,51 @@ TEST_CASE("stopping the server waits for its connection threads") {
         ::close(ui);
         ::close(idle);
     }
+}
+
+TEST_CASE("idle connections make room for a new request") {
+    const int port = 18571;
+    HttpServer server;
+    server.start(port, [](const HttpRequest&, HttpResponse& res) { res.set_text("{\"ok\":true}"); });
+    std::vector<int> idle;
+    for (int i = 0; i < 300; ++i) idle.push_back(connect_local(port));  // they send nothing and stay open
+    const int fd = connect_local(port);
+    REQUIRE(fd >= 0);
+    timeval tv{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    const std::string request = "GET /livez HTTP/1.1\r\nHost: x\r\n\r\n";
+    ::send(fd, request.data(), request.size(), 0);
+    char buf[64] = {};
+    CHECK(::recv(fd, buf, sizeof(buf) - 1, 0) > 0);
+    CHECK(std::string(buf).rfind("HTTP/1.1 200", 0) == 0);
+    // The oldest ones were closed, the newest are still open.
+    ::setsockopt(idle.front(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    CHECK(::recv(idle.front(), buf, sizeof(buf), 0) == 0);
+    CHECK(::recv(idle.back(), buf, sizeof(buf), MSG_DONTWAIT) < 0);
+    ::close(fd);
+    for (const int f : idle) ::close(f);
+}
+
+TEST_CASE("a running upload is not closed for silent connections") {
+    const int port = 18572;
+    HttpServer server;
+    server.start(port, [](const HttpRequest& req, HttpResponse& res) { res.set_text(std::to_string(req.body.size())); });
+    const int fd = connect_local(port);
+    REQUIRE(fd >= 0);
+    const std::string head = "PUT /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n";
+    ::send(fd, head.data(), head.size(), MSG_NOSIGNAL);
+    const std::string part(100, 'x');
+    std::vector<int> idle;
+    for (int i = 0; i < 10; ++i) {
+        ::send(fd, part.data(), part.size(), MSG_NOSIGNAL);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        for (int n = 0; n < 30; ++n) idle.push_back(connect_local(port));
+    }
+    timeval tv{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char buf[64] = {};
+    CHECK(::recv(fd, buf, sizeof(buf) - 1, 0) > 0);
+    CHECK(std::string(buf).rfind("HTTP/1.1 200", 0) == 0);
+    ::close(fd);
+    for (const int f : idle) ::close(f);
 }
