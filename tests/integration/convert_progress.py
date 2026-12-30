@@ -30,7 +30,7 @@ def http(method, path, body=None, raw=None, timeout=60):
 
 
 def main():
-    work = Path("/tmp/mtp-progress")
+    work = Path(f"/tmp/mtp-progress-{os.getpid()}")
     work.mkdir(parents=True, exist_ok=True)
     clip = work / "clip.mp4"
     # 4 s at 25 fps becomes 200 frames of 1080p50 ProRes HQ: with one thread several reports long.
@@ -55,7 +55,7 @@ def main():
             "PLAYER_STATE": str(work / "state.json"),
             "PLAYER_FONT_DIR": str(ROOT / "assets" / "fonts"),
             "PLAYER_WEB_ROOT": str(ROOT / "web" / "dist"),
-            "MXL_OUTPUT_DOMAIN_DIR": "/dev/shm/mtp-progress",
+            "MXL_OUTPUT_DOMAIN_DIR": f"/dev/shm/mtp-progress-{os.getpid()}",
             "NMOS_SEED": "progress-player",
             "WEB_PORT": str(PORT),
             "NMOS_PORT": str(PORT + 1),
@@ -91,11 +91,12 @@ def main():
                 break
             time.sleep(0.1)
         assert job and job["state"] == "done", job
-        partial = [p for p in seen if 0 < p < 1]
-        assert partial, f"no progress between 0 and 1 while running: {seen[:20]}"
+        # The step to 0.95 for the audio comes without ffmpeg's report: only values below 0.9 prove it.
+        partial = {p for p in seen if 0 < p < 0.9}
+        assert len(partial) >= 3, f"too few progress values from ffmpeg: {sorted(set(seen))}"
         assert seen == sorted(seen), f"progress went back: {seen}"
         assert job["progress"] == 1, job
-        print("progress ok", "reports", len(set(partial)), "max while running", max(seen), "took", round(job["duration_s"], 1), "s")
+        print("progress ok", "reports", len(partial), "max while running", max(seen), "took", round(job["duration_s"], 1), "s")
     finally:
         proc.send_signal(signal.SIGTERM)
         try:

@@ -567,15 +567,13 @@ void Library::worker() {
 }
 
 double ffmpeg_out_time_s(std::string_view line) {
-    for (const std::string_view key : {"out_time_us=", "out_time_ms="}) {
-        if (line.substr(0, key.size()) != key) continue;
-        const std::string value(line.substr(key.size()));
-        char* end = nullptr;
-        const long long us = std::strtoll(value.c_str(), &end, 10);
-        if (end == value.c_str() || us < 0) return -1;  // N/A before the first frame
-        return static_cast<double>(us) / 1e6;
-    }
-    return -1;
+    constexpr std::string_view key = "out_time_us=";
+    if (line.substr(0, key.size()) != key) return -1;
+    const std::string value(line.substr(key.size()));
+    char* end = nullptr;
+    const long long us = std::strtoll(value.c_str(), &end, 10);
+    if (end == value.c_str() || us < 0) return -1;  // N/A before the first frame
+    return static_cast<double>(us) / 1e6;
 }
 
 void Library::set_progress(const std::string& job_id, double progress) {

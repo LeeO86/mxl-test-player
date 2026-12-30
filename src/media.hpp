@@ -138,8 +138,8 @@ private:
 
 const char* item_type_name(ItemType t);
 
-// Seconds of output written, from a line of ffmpeg's -progress report ("out_time_us=…"; the older
-// "out_time_ms=" counts microseconds too). Negative for other lines and for "N/A".
+// Seconds of output written, from a line of ffmpeg's -progress report ("out_time_us=…").
+// Negative for other lines and for "N/A".
 double ffmpeg_out_time_s(std::string_view line);
 ItemType parse_item_type(std::string_view s);
 

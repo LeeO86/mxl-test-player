@@ -396,7 +396,6 @@ TEST_CASE("importing the same file again keeps one library item") {
 
 TEST_CASE("ffmpeg's progress report gives the seconds written") {
     CHECK(ffmpeg_out_time_s("out_time_us=2500000") == doctest::Approx(2.5));
-    CHECK(ffmpeg_out_time_s("out_time_ms=2500000") == doctest::Approx(2.5));  // microseconds as well
     CHECK(ffmpeg_out_time_s("out_time_us=N/A") < 0);
     CHECK(ffmpeg_out_time_s("out_time=00:00:02.500000") < 0);
     CHECK(ffmpeg_out_time_s("progress=continue") < 0);
