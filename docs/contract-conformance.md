@@ -48,7 +48,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-5, STA-12, EXP-3, RES-5, R
 | MXL-14 | not applicable | No readers |
 | MXL-15 | met | `MXL_TAG` in `CMakeLists.txt` |
 | MXL-16 | met | Commit 218ddaa, as the other functions of mxl-stack |
-| MXL-17 | met | No change of the commit in 1.5.0 |
+| MXL-17 | met | No change of the commit in 1.6.0 |
 
 ## Time
 
