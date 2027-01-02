@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -102,7 +103,7 @@ std::string header_get(const std::map<std::string, std::string>& h, const std::s
 
 void write_all(int fd, const char* p, std::size_t n) {
     while (n) {
-        const ssize_t w = ::send(fd, p, n, 0);
+        const ssize_t w = ::send(fd, p, n, MSG_NOSIGNAL);
         if (w <= 0) return;
         p += w;
         n -= static_cast<std::size_t>(w);
@@ -116,6 +117,26 @@ constexpr std::size_t kMaxQueuedBytes = 1 << 20;
 // this long to arrive, and beyond the limit the oldest connection makes room for a new one.
 constexpr int kRequestTimeoutS = 10;
 constexpr std::size_t kMaxConnections = 128;
+
+// A body is held in memory. Only the chunks of an upload may be larger than kMaxBody, and only some of
+// them are received at once; the others wait for their turn.
+constexpr std::size_t kMaxHead = 64 << 10;
+constexpr std::size_t kMaxBody = 1 << 20;
+constexpr std::size_t kMaxChunk = 16 << 20;
+constexpr int kMaxLargeBodies = 8;
+constexpr int kLargeBodyWaitS = 30;
+
+bool is_upload_chunk(const HttpRequest& req) {
+    return req.method == "PUT" && starts_with(req.path, "/api/v1/uploads/") && req.path.find("/chunks/") != std::string::npos;
+}
+
+// An answer that is given before the body was read.
+void refuse(int fd, const std::string& status, const std::string& error) {
+    const std::string body = "{\"error\":\"" + error + "\"}";
+    const std::string msg = "HTTP/1.1 " + status + "\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + std::to_string(body.size()) +
+                            "\r\nConnection: close\r\n\r\n" + body;
+    write_all(fd, msg.data(), msg.size());
+}
 
 std::string peer_of(int fd) {
     sockaddr_in addr{};
@@ -166,10 +187,27 @@ std::string query_get(const std::string& query, const std::string& key) {
     return {};
 }
 
+bool origin_allowed(const std::string& origin, const std::string& host, const std::string& forwarded_host) {
+    if (origin.empty()) return true;
+    const auto scheme = origin.find("://");
+    if (scheme == std::string::npos || origin.find_first_of(", \t") != std::string::npos) return false;
+    // Lower case, the first host of a proxy's list, without the default ports.
+    const auto normal = [](std::string s) {
+        s.erase(std::min(s.find_first_of(", \t"), s.size()));
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        for (const std::string port : {":80", ":443"})
+            if (s.ends_with(port)) return s.substr(0, s.size() - port.size());
+        return s;
+    };
+    const auto site = normal(origin.substr(scheme + 3));
+    return !site.empty() && (site == normal(host) || site == normal(forwarded_host));
+}
+
 HttpServer::~HttpServer() { stop(); }
 
-void HttpServer::start(int port, Handler handler) {
+void HttpServer::start(int port, Handler handler, bool any_origin) {
     port_ = port;
+    any_origin_ = any_origin;
     handler_ = std::move(handler);
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) throw Error("socket failed");
@@ -200,7 +238,11 @@ void HttpServer::stop() {
     // Wake every serve() thread (web UIs and requests still waiting for data) and wait until all
     // have ended: until then they use this object's locks and handler.
     std::unique_lock lock(conns_mu_);
-    for (const auto& [fd, info] : conns_) shutdown(fd, SHUT_RDWR);  // its serve() thread closes it
+    for (auto& [fd, info] : conns_) {
+        info.closing = true;
+        shutdown(fd, SHUT_RDWR);  // its serve() thread closes it
+    }
+    conns_cv_.notify_all();
     conns_cv_.wait(lock, [this] { return conns_.empty(); });
 }
 
@@ -209,6 +251,7 @@ void HttpServer::stop() {
 void HttpServer::end_conn(int fd) {
     {
         std::lock_guard lock(conns_mu_);
+        if (const auto it = conns_.find(fd); it != conns_.end() && it->second.large_body) --large_bodies_;
         conns_.erase(fd);
         conns_cv_.notify_all();
     }
@@ -235,7 +278,20 @@ bool HttpServer::close_oldest() {
     }
     if (oldest == conns_.end()) return false;
     oldest->second.closing = true;
+    conns_cv_.notify_all();  // it may wait in take_large_body()
     shutdown(oldest->first, SHUT_RDWR);
+    return true;
+}
+
+// Waits for one of the kMaxLargeBodies places; end_conn() gives it back. False when none got free in
+// time or the connection was closed meanwhile.
+bool HttpServer::take_large_body(int fd) {
+    std::unique_lock lock(conns_mu_);
+    auto& info = conns_.at(fd);  // only this thread erases it
+    conns_cv_.wait_for(lock, std::chrono::seconds(kLargeBodyWaitS), [&] { return info.closing || large_bodies_ < kMaxLargeBodies; });
+    if (info.closing || large_bodies_ >= kMaxLargeBodies) return false;
+    info.large_body = true;
+    ++large_bodies_;
     return true;
 }
 
@@ -260,7 +316,14 @@ void HttpServer::accept_loop() {
         }
         set_conn(fd, Conn::Waiting);
         try {
-            std::thread(&HttpServer::serve, this, fd).detach();
+            std::thread([this, fd] {
+                try {
+                    serve(fd);
+                } catch (const std::exception& ex) {  // no memory: this connection ends, not the player
+                    log_warn(std::string("http connection ended: ") + ex.what());
+                    end_conn(fd);
+                }
+            }).detach();
         } catch (const std::system_error&) {  // no more threads
             end_conn(fd);
         }
@@ -323,7 +386,7 @@ void HttpServer::serve(int fd) {
             return;
         }
         header.append(buf, buf + n);
-        if (header.size() > 1024 * 1024 || std::chrono::steady_clock::now() > deadline) {
+        if (header.size() > kMaxHead || std::chrono::steady_clock::now() > deadline) {
             end_conn(fd);
             return;
         }
@@ -362,7 +425,15 @@ void HttpServer::serve(int fd) {
         req.headers[key] = val;
     }
     const auto upgrade = header_get(req.headers, "Upgrade");
-    if (req.method == "GET" && strcasecmp(upgrade.c_str(), "websocket") == 0 && req.path == "/api/v1/events") {
+    const bool events = req.method == "GET" && strcasecmp(upgrade.c_str(), "websocket") == 0 && req.path == "/api/v1/events";
+    const bool reads = req.method == "GET" || req.method == "HEAD" || req.method == "OPTIONS";
+    if ((events || !reads) && !any_origin_ &&
+        !origin_allowed(header_get(req.headers, "Origin"), header_get(req.headers, "Host"), header_get(req.headers, "X-Forwarded-Host"))) {
+        refuse(fd, "403 Forbidden", "origin not allowed");
+        end_conn(fd);
+        return;
+    }
+    if (events) {
         const auto key = header_get(req.headers, "Sec-WebSocket-Key");
         std::string resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
                            ws_accept(key) + "\r\n\r\n";
@@ -375,9 +446,8 @@ void HttpServer::serve(int fd) {
         client->peer = peer_of(fd);
         add_ws(client);
         // Drain client frames until the socket closes. Payloads are ignored; the UI is push-only.
-        std::vector<char> tmp(4096);
         while (!stop_) {
-            const ssize_t n = recv(fd, tmp.data(), tmp.size(), 0);
+            const ssize_t n = recv(fd, buf, sizeof(buf), 0);
             if (n <= 0) break;
         }
         drop_ws(client);
@@ -388,12 +458,17 @@ void HttpServer::serve(int fd) {
     }
     std::size_t content_length = 0;
     if (auto cl = header_get(req.headers, "Content-Length"); !cl.empty()) content_length = static_cast<std::size_t>(std::strtoull(cl.c_str(), nullptr, 10));
-    if (content_length > (64ull << 20)) {
-        const char* msg = "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-        write_all(fd, msg, std::strlen(msg));
+    if (content_length > (is_upload_chunk(req) ? kMaxChunk : kMaxBody)) {
+        refuse(fd, "413 Payload Too Large", is_upload_chunk(req) ? "a chunk has at most 16 MiB" : "a request has at most 1 MiB");
         end_conn(fd);
         return;
     }
+    if (content_length > kMaxBody && !take_large_body(fd)) {
+        refuse(fd, "503 Service Unavailable", "too many uploads at once");
+        end_conn(fd);
+        return;
+    }
+    req.body.reserve(content_length);
     req.body.assign(rest.begin(), rest.end());
     while (req.body.size() < content_length) {
         set_conn(fd, Conn::Receiving);  // again after every part
@@ -430,7 +505,7 @@ void HttpServer::serve(int fd) {
     os << "HTTP/1.1 " << res.status << " " << status_text << "\r\n";
     os << "Content-Type: " << res.content_type << "\r\n";
     os << "Content-Length: " << res.body.size() << "\r\n";
-    if (res.cors) {
+    if (any_origin_) {
         os << "Access-Control-Allow-Origin: *\r\n";
         os << "Access-Control-Allow-Methods: GET,POST,PUT,PATCH,DELETE,OPTIONS\r\n";
         os << "Access-Control-Allow-Headers: Content-Type\r\n";

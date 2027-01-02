@@ -486,7 +486,10 @@ is kept (configurable retention) so changing the platform format later is possib
   `"nmos_registered": false` and the metric `nmos_registered` is 0. `timing_trusted` is false when
   the host clock does not know the TAI offset (37 s).
 - Unauthenticated by design (lab network). Upload size limit configurable
-  (default 20 GB); the platform ingress must allow it.
+  (default 20 GB); the platform ingress must allow it. A request body has at most 1 MiB,
+  an upload chunk 16 MiB; 8 chunks are received at once.
+- `WEB_PORT` refuses a write or a WebSocket whose `Origin` is not its `Host` or `X-Forwarded-Host`
+  (403) and sends no CORS headers; `NMOS_PORT` keeps them.
 
 ### 9.1 Widgets (1.2.0, operator screens)
 
@@ -494,8 +497,8 @@ The contract of mxl-webrtc-monitor 1.3.0, mxl-replay 1.4.0 and mxl-color-correct
 
 - `GET /widgets` answers `[{id, title, params, min_size: {w, h}, version}]` (`params` a
   JSON schema of the query). It carries `Access-Control-Allow-Origin` for an `Origin`
-  that `WIDGET_FRAME_ANCESTORS` lists (or `*`), and `Vary: Origin`, instead of the API's
-  `*`; GET only (405 otherwise).
+  that `WIDGET_FRAME_ANCESTORS` lists (or `*`), and `Vary: Origin`;
+  the rest of `WEB_PORT` sends no CORS headers. GET only (405 otherwise).
 - `transport` (`output`, required, 1..`PLAYER_OUTPUTS`: 1 is the first output, API index 0;
   `min_size` 420×160): one output's label, format and transport state, what it plays
   (pattern and test audio, item, or playlist and item), Play/Pause/Stop, Restart, Step,
@@ -550,7 +553,8 @@ Configuration (env > file > default; invalid exits 78):
 Unknown environment variables are ignored. A port that cannot be bound exits 75.
 SIGTERM stops ffmpeg children immediately, releases MXL writers, DELETEs the
 node from the registry, and with `MXL_CLEANUP_ON_EXIT=true` removes only this
-output domain (not while another process writes a flow in it), then exits 143. The work is bounded by `SHUTDOWN_TIMEOUT_S`.
+output domain (not while another process writes a flow in it; only MXL's files, the directory
+stays when something else is in it), then exits 143. The work is bounded by `SHUTDOWN_TIMEOUT_S`.
 Operator state is only under `CONFIG_DIR`. Nothing secret is logged or exported.
 
 Metrics (prefix `mxl_test_player_`): `output_state`, `grains_written_total`,

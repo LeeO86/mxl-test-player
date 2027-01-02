@@ -52,7 +52,7 @@ Precedence is environment, then the JSON file (`--config`, else `PLAYER_CONFIG`,
 | `MXL_OUTPUT_DOMAIN_DIR` | `<scan>/player-<seed>` | This function's domain. Created if missing |
 | `MXL_OUTPUT_DOMAIN_ID` | UUIDv5(seed, `domain`) | Used when the domain is created. When it is set and an existing `domain_def.json` has another id (capital letters do not matter), the player exits 78 and writes nothing there; when it is not set, the existing id is logged and kept |
 | `MXL_HISTORY_DURATION_NS` | `1000000000` | Written into `options.json` only when that file is created |
-| `MXL_CLEANUP_ON_EXIT` | `false` | Remove only this domain on shutdown. It stays while another process writes a flow in it (rolling update) |
+| `MXL_CLEANUP_ON_EXIT` | `false` | Remove only this domain on shutdown. It stays while another process writes a flow in it (rolling update). Files that are not MXL's stay, and then the directory too |
 | `NMOS_REGISTRY_ADDRESS` | empty | Registration API host. Empty disables registration |
 | `NMOS_REGISTRY_PORT` | `3210` | Registration API port |
 | `NMOS_QUERY_ADDRESS` | registry address | Query API host |
@@ -116,6 +116,10 @@ Widgets: operator screens can frame one output's transport. `GET /widgets` lists
 `/readyz` is 200 when the process is serving, the flow of every sender that is on is in the MXL domain and, if a registry is configured, the registry has accepted this node once since the start. Otherwise it is 503 and the body has a `reason`. The body is JSON: `{"status": "ok", "nmos_registered": true, "timing_trusted": true}`. A registry that is lost later does not change the code, only `nmos_registered` (also a metric).
 
 `DELETE /api/v1/library/{id}` answers 409 while the item is on air: an output plays or holds it, has it in its playlist, or shows it as a moving box.
+
+There is no login: run it in a trusted network or behind a proxy with a login. On `WEB_PORT` a browser page of another site can neither change anything nor open the WebSocket (403), and the answers carry no CORS headers (`/widgets`: see `WIDGET_FRAME_ANCESTORS`). The `Origin` must be the `Host` or the `X-Forwarded-Host` of the request, so **a reverse proxy must pass one of them as the browser sent it, with a port other than 80 and 443** (nginx: `proxy_set_header Host $http_host;`). Requests without an `Origin` (scripts, probes) are accepted. A widget in a frame with `sandbox` needs `allow-same-origin`. `NMOS_PORT` keeps CORS for controllers in a browser.
+
+A request body has at most 1 MiB, an upload chunk 16 MiB (413 above that; `chunk_size` in the answer to `POST /api/v1/uploads` is 8 MiB). 8 chunks are received at once; others wait up to 30 s, then get 503.
 
 An upload is refused with 413 when it has more bytes than announced, 400 when it is not complete, and 507 when the library volume is full.
 

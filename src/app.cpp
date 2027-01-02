@@ -118,10 +118,12 @@ struct App::Impl {
     std::string web_root;
     Uuid node;
     std::string domain_id;
+    std::mutex lists_mu;  // presets and playlists; not held during save_state()
     std::vector<json> presets;
     std::vector<json> playlists;
+    std::mutex mu;  // uploads
     std::map<std::string, Upload> uploads;
-    std::mutex mu;
+    std::uint64_t upload_count = 0;  // since the start
     std::string state_error;  // the last one logged
     std::mutex nmos_mu;  // refresh_nmos(): the outputs are read and handed over as one step
     std::set<std::string> same_labels;  // used by more than one output, as logged last (nmos_mu)
@@ -138,6 +140,7 @@ struct App::Impl {
         : cfg(std::move(c)), library(cfg) {}
 
     json outputs_state() const;
+    json saved_state();
     void save_state();
     void load_state();
     void apply_state(const json& j, const std::string& client);
@@ -171,11 +174,20 @@ json App::Impl::outputs_state() const {
     return arr;
 }
 
+// What the state file and the export hold.
+json App::Impl::saved_state() {
+    json state{{"outputs", outputs_state()}};
+    std::lock_guard lock(lists_mu);
+    state["presets"] = presets;
+    state["playlists"] = playlists;
+    return state;
+}
+
 void App::Impl::save_state() {
     std::lock_guard state_lock(state_mu);
     std::error_code ec;
     fs::create_directories(fs::path(cfg.state_path).parent_path(), ec);
-    const auto error = write_file_atomic(cfg.state_path, json{{"outputs", outputs_state()}, {"presets", presets}, {"playlists", playlists}}.dump(2));
+    const auto error = write_file_atomic(cfg.state_path, saved_state().dump(2));
     if (error != state_error && !error.empty()) log_error("state: " + error + "; the last saved state stays");  // once, not at every change
     state_error = error;
 }
@@ -237,11 +249,14 @@ void App::Impl::load_state() {
 
 void App::Impl::apply_state(const json& state, const std::string& client) {
     json j = state;
-    if (j.contains("presets") && j["presets"].is_array()) presets = j["presets"].get<std::vector<json>>();
-    if (j.contains("playlists") && j["playlists"].is_array()) playlists = j["playlists"].get<std::vector<json>>();
-    // From a state file of an older version, which took such ids.
-    std::erase_if(presets, has_bad_id);
-    std::erase_if(playlists, has_bad_id);
+    {
+        std::lock_guard lock(lists_mu);
+        if (j.contains("presets") && j["presets"].is_array()) presets = j["presets"].get<std::vector<json>>();
+        if (j.contains("playlists") && j["playlists"].is_array()) playlists = j["playlists"].get<std::vector<json>>();
+        // From a state file of an older version, which took such ids.
+        std::erase_if(presets, has_bad_id);
+        std::erase_if(playlists, has_bad_id);
+    }
     if (!j.contains("outputs")) return;
     int i = 0;
     for (const auto& o : j["outputs"]) {
@@ -492,9 +507,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                             {"nmos_label", cfg.nmos_label},
                             {"nmos_seed", cfg.nmos_seed},
                             {"nmos_host_address", cfg.nmos_host_address}}},
-                      {"state", json{{"outputs", outputs_state()},
-                                      {"presets", presets},
-                                      {"playlists", playlists}}}});
+                      {"state", saved_state()}});
             return;
         }
         if (path == "/api/v1/config/import" && req.method == "POST") {
@@ -576,8 +589,11 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                     json found;
                     for (const auto& p : builtin_presets())
                         if (p["id"] == id) found = p;
-                    for (const auto& p : presets)
-                        if (p.value("id", "") == id) found = p;
+                    {
+                        std::lock_guard lock(lists_mu);
+                        for (const auto& p : presets)
+                            if (p.value("id", "") == id) found = p;
+                    }
                     if (found.is_null()) {
                         text(json{{"error", "unknown preset"}}, 404);
                         return;
@@ -737,7 +753,10 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
         if (path == "/api/v1/uploads" && req.method == "POST") {
             auto b = body_json();
             Upload u;
-            u.id = uuid_v5(uuid_namespace_dns(), b.value("name", "upload") + std::to_string(uploads.size())).str();
+            {
+                std::lock_guard lock(mu);
+                u.id = uuid_v5(uuid_namespace_dns(), b.value("name", "upload") + std::to_string(upload_count++)).str();
+            }
             // Only the file name: a path in it would write outside the library.
             u.name = fs::path(b.value("name", "upload.bin")).filename().string();
             if (u.name.empty() || u.name == "." || u.name == ".." || u.name.size() > 200) {
@@ -831,6 +850,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
         }
         if (path == "/api/v1/presets" && req.method == "GET") {
             json arr = builtin_presets();
+            std::lock_guard lock(lists_mu);
             for (const auto& p : presets) arr.push_back(p);
             text(arr);
             return;
@@ -840,45 +860,59 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             if (has_bad_id(b)) throw Error("id is not text");
             if (!b.contains("id")) b["id"] = uuid_v5(node, b.value("name", "preset")).str();
             b["builtin"] = false;
-            presets.push_back(b);
+            {
+                std::lock_guard lock(lists_mu);
+                presets.push_back(b);
+            }
             save_state();
             text(b, 201);
             return;
         }
         if (path.rfind("/api/v1/presets/", 0) == 0 && req.method == "DELETE") {
             const auto id = path.substr(std::string("/api/v1/presets/").size());
-            presets.erase(std::remove_if(presets.begin(), presets.end(), [&](const json& p) { return p.value("id", "") == id; }), presets.end());
+            {
+                std::lock_guard lock(lists_mu);
+                std::erase_if(presets, [&](const json& p) { return p.value("id", "") == id; });
+            }
             save_state();
             text(json{{"ok", true}});
             return;
         }
         if (path == "/api/v1/playlists" && req.method == "GET") {
+            std::lock_guard lock(lists_mu);
             text(playlists);
             return;
         }
         if (path == "/api/v1/playlists" && req.method == "POST") {
             auto b = body_json();
             if (has_bad_id(b)) throw Error("id is not text");
-            if (!b.contains("id")) b["id"] = uuid_v5(node, std::to_string(playlists.size()) + b.value("name", "pl")).str();
-            playlists.push_back(b);
+            {
+                std::lock_guard lock(lists_mu);
+                if (!b.contains("id")) b["id"] = uuid_v5(node, std::to_string(playlists.size()) + b.value("name", "pl")).str();
+                playlists.push_back(b);
+            }
             save_state();
             text(b, 201);
             return;
         }
         if (path.rfind("/api/v1/playlists/", 0) == 0) {
             const auto id = path.substr(std::string("/api/v1/playlists/").size());
+            const bool change = req.method == "PUT" || req.method == "PATCH";
+            auto b = change ? body_json() : json();
+            std::unique_lock lock(lists_mu);
             for (auto it = playlists.begin(); it != playlists.end(); ++it) {
                 if (it->value("id", "") != id) continue;
                 if (req.method == "DELETE") {
                     playlists.erase(it);
+                    lock.unlock();
                     save_state();
                     text(json{{"ok", true}});
                     return;
                 }
-                if (req.method == "PUT" || req.method == "PATCH") {
-                    auto b = body_json();
+                if (change) {
                     b["id"] = id;
                     *it = b;
+                    lock.unlock();
                     save_state();
                     text(b);
                     return;
@@ -966,7 +1000,7 @@ App::App(Config cfg) : impl_(new Impl(std::move(cfg))) {
     impl_->refresh_nmos();
     impl_->nmos.start(impl_->cfg.nmos_registry_address, impl_->cfg.nmos_registry_port, impl_->cfg.nmos_query_address,
                       impl_->cfg.nmos_query_port);
-    impl_->nmos_http.start(impl_->cfg.nmos_port, [this](const HttpRequest& rq, HttpResponse& rs) { impl_->nmos.handle(rq, rs); });
+    impl_->nmos_http.start(impl_->cfg.nmos_port, [this](const HttpRequest& rq, HttpResponse& rs) { impl_->nmos.handle(rq, rs); }, true);
     impl_->web.start(impl_->cfg.web_port, [this](const HttpRequest& rq, HttpResponse& rs) { impl_->handle(rq, rs); });
     impl_->meter_thread = std::thread([this] {
         while (!impl_->stop) {

@@ -1460,7 +1460,6 @@ TEST_CASE("widgets: the list with CORS for listed origins, the page with CSP fra
 
     auto list = get("/widgets", "", "https://designer.example");
     CHECK(list.status == 200);
-    CHECK_FALSE(list.cors);
     CHECK(header(list, "Access-Control-Allow-Origin") == "https://designer.example");
     CHECK(header(list, "Vary") == "Origin");
     const auto body = nlohmann::json::parse(std::string(list.body.begin(), list.body.end()));
@@ -1485,7 +1484,6 @@ TEST_CASE("widgets: the list with CORS for listed origins, the page with CSP fra
 
     auto page = get("/widget/transport", "output=2&theme=transparent");
     CHECK(page.status == 200);
-    CHECK_FALSE(page.cors);
     CHECK(page.content_type.rfind("text/html", 0) == 0);
     CHECK(std::string(page.body.begin(), page.body.end()) == "<!doctype html><title>ui</title>");
     CHECK(header(page, "Content-Security-Policy") == "frame-ancestors 'self' https://designer.example");
@@ -1545,6 +1543,35 @@ TEST_CASE("output domain is created once and not overwritten") {
     CHECK(ensure_output_domain(dir.string(), "AAAAAAAA-1111-5111-8111-111111111111", 1000000000ull, true) ==
           "aaaaaaaa-1111-5111-8111-111111111111");
     std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("removing a domain keeps the files that are not MXL's") {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / ("mtp-remove-domain-" + std::to_string(::getpid()));
+    const auto dir = root / "domain";
+    const auto fill = [&] {
+        fs::create_directories(dir / "33333333-3333-5333-8333-333333333333.mxl-flow" / "grains");
+        fs::create_directories(dir / ".mxl-tmp-abc");
+        std::ofstream(dir / "domain_def.json") << "{}";
+        std::ofstream(dir / "options.json") << "{}";
+    };
+    fill();
+    CHECK(remove_domain(dir.string()));
+    CHECK_FALSE(fs::exists(dir));
+
+    fill();
+    fs::create_directories(root / "outside");
+    std::ofstream(root / "outside" / "keep") << "x";
+    fs::create_directories(dir / "notes");
+    std::ofstream(dir / "notes" / "keep") << "x";
+    std::ofstream(dir / "keep") << "x";
+    fs::create_directory_symlink(root / "outside", dir / "link.mxl-flow");
+    CHECK_FALSE(remove_domain(dir.string()));
+    CHECK(fs::exists(dir / "notes" / "keep"));
+    CHECK(fs::exists(dir / "keep"));
+    CHECK(fs::exists(root / "outside" / "keep"));
+    CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator{}) == 2);
+    fs::remove_all(root);
 }
 
 TEST_CASE("yes/no settings take the usual words in any case, and nothing else") {
@@ -1816,4 +1843,118 @@ TEST_CASE("a running upload is not closed for silent connections") {
     CHECK(std::string(buf).rfind("HTTP/1.1 200", 0) == 0);
     ::close(fd);
     for (const int f : idle) ::close(f);
+}
+
+TEST_CASE("origin_allowed: no Origin, or the host the browser asked for") {
+    CHECK(origin_allowed("", "player.example:8130", ""));
+    CHECK(origin_allowed("http://player.example:8130", "player.example:8130", ""));
+    CHECK(origin_allowed("http://Player.Example:8130", "player.example:8130", ""));
+    CHECK(origin_allowed("https://player.example", "player.example:443", ""));
+    CHECK(origin_allowed("http://player.example:80", "player.example", ""));
+    CHECK(origin_allowed("http://[fd00::1]:8130", "[fd00::1]:8130", ""));
+    // Behind a proxy that asks for the service by another name.
+    CHECK(origin_allowed("https://player.example", "10.0.0.5:8130", "player.example"));
+    CHECK(origin_allowed("https://player.example", "10.0.0.5:8130", "player.example, inner.example"));
+    CHECK_FALSE(origin_allowed("https://inner.example", "10.0.0.5:8130", "player.example, inner.example"));
+
+    CHECK_FALSE(origin_allowed("http://other.example", "player.example:8130", ""));
+    CHECK_FALSE(origin_allowed("http://player.example", "player.example:8130", ""));
+    CHECK_FALSE(origin_allowed("http://player.example:8131", "player.example:8130", ""));
+    for (const std::string unreadable : {"null", "player.example", "http://", "://", "http://player.example/", "http://u@player.example", "http://player.example, x"})
+        CHECK_MESSAGE(!origin_allowed(unreadable, "player.example", ""), unreadable);
+    CHECK_FALSE(origin_allowed("http://", "", ""));
+}
+
+namespace {
+// Sends a request and returns the start of the answer; `length` may announce more than `body` has.
+std::string answer_of(int port, const std::string& line, const std::string& headers, const std::string& body = "", std::size_t length = 0) {
+    const int fd = connect_local(port);
+    timeval tv{5, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    const std::string data = line + " HTTP/1.1\r\nHost: localhost\r\n" + headers + "Content-Length: " + std::to_string(std::max(length, body.size())) + "\r\n\r\n" + body;
+    ::send(fd, data.data(), data.size(), MSG_NOSIGNAL);
+    std::string got;
+    char buf[4096];
+    for (ssize_t n; (n = ::recv(fd, buf, sizeof(buf), 0)) > 0;) {
+        got.append(buf, buf + n);
+        if (got.rfind("HTTP/1.1 101", 0) == 0) break;
+    }
+    ::close(fd);
+    return got;
+}
+bool has_status(const std::string& answer, int status) { return answer.rfind("HTTP/1.1 " + std::to_string(status) + " ", 0) == 0; }
+}  // namespace
+
+TEST_CASE("the web port refuses writes and WebSockets from pages of other sites, the NMOS port takes them") {
+    HttpServer web, nmos;
+    std::atomic<int> writes{0};
+    const auto handler = [&](const HttpRequest& req, HttpResponse& res) {
+        if (req.method != "GET" && req.method != "OPTIONS") ++writes;
+        res.set_text("{}");
+    };
+    web.start(18573, handler);
+    nmos.start(18574, handler, true);
+    const std::string upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    for (const std::string origin : {"Origin: http://other.example\r\n", "Origin: null\r\n", "origin: localhost\r\n"}) {
+        for (const std::string method : {"POST", "PUT", "PATCH", "DELETE"}) CHECK(has_status(answer_of(18573, method + " /api/v1/presets", origin, "{}"), 403));
+        CHECK(has_status(answer_of(18573, "GET /api/v1/events", origin + upgrade), 403));
+    }
+    CHECK(writes == 0);
+    for (const std::string origin : {"", "Origin: http://localhost\r\n", "Origin: https://ui.example\r\nX-Forwarded-Host: ui.example\r\n"}) {
+        CHECK(has_status(answer_of(18573, "POST /api/v1/presets", origin, "{}"), 200));
+        CHECK(has_status(answer_of(18573, "GET /api/v1/events", origin + upgrade), 101));
+    }
+    CHECK(writes == 3);
+    for (const std::string line : {"GET /livez", "GET /api/v1/outputs", "OPTIONS /api/v1/presets"}) {
+        const auto answer = answer_of(18573, line, "Origin: http://other.example\r\n");
+        CHECK(has_status(answer, 200));
+        CHECK(answer.find("Access-Control-") == std::string::npos);
+    }
+    const auto controller = answer_of(18574, "PATCH /x-nmos/", "Origin: http://other.example\r\n", "{}");
+    CHECK(has_status(controller, 200));
+    CHECK(controller.find("Access-Control-Allow-Origin: *\r\n") != std::string::npos);
+}
+
+TEST_CASE("a request has at most 1 MiB, an upload chunk 16 MiB") {
+    HttpServer server;
+    server.start(18575, [](const HttpRequest& req, HttpResponse& res) { res.set_text(std::to_string(req.body.size())); });
+    constexpr std::size_t mib = 1 << 20;
+    const std::string chunk = "PUT /api/v1/uploads/x/chunks/0";
+    for (const auto& [line, limit] : {std::pair<std::string, std::size_t>{"POST /api/v1/config/import", mib}, {chunk, 16 * mib}}) {
+        const auto whole = answer_of(18575, line, "", std::string(limit, 'x'));
+        CHECK(has_status(whole, 200));
+        CHECK(whole.ends_with("\r\n\r\n" + std::to_string(limit)));
+        CHECK(has_status(answer_of(18575, line, "", "", limit + 1), 413));
+    }
+    CHECK(has_status(answer_of(18575, "POST /api/v1/uploads/x/chunks/0", "", "", mib + 1), 413));
+}
+
+TEST_CASE("8 upload chunks are received at once, the next one waits and the rest of the API does not") {
+    HttpServer server;
+    server.start(18576, [](const HttpRequest&, HttpResponse& res) { res.set_text("{}"); });
+    const std::string head = "PUT /api/v1/uploads/x/chunks/0 HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\n";
+    std::vector<int> open;
+    for (int i = 0; i < 8; ++i) {
+        open.push_back(connect_local(18576));
+        ::send(open.back(), head.data(), head.size(), MSG_NOSIGNAL);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    auto ninth = std::async(std::launch::async, [] { return answer_of(18576, "PUT /api/v1/uploads/x/chunks/1", "", std::string(2000000, 'x')); });
+    CHECK(ninth.wait_for(std::chrono::milliseconds(500)) == std::future_status::timeout);
+    CHECK(has_status(answer_of(18576, "GET /livez", ""), 200));
+    CHECK(has_status(answer_of(18576, "POST /api/v1/presets", "", "{}"), 200));
+    ::close(open.front());
+    CHECK(has_status(ninth.get(), 200));
+    // A stop does not wait for the one that waits.
+    open.front() = connect_local(18576);
+    ::send(open.front(), head.data(), head.size(), MSG_NOSIGNAL);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const int waiting = connect_local(18576);
+    ::send(waiting, head.data(), head.size(), MSG_NOSIGNAL);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto started = std::chrono::steady_clock::now();
+    server.stop();
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(2));
+    for (const int fd : open) ::close(fd);
+    ::close(waiting);
 }

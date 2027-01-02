@@ -27,16 +27,22 @@ struct HttpResponse {
     std::string content_type = "application/json; charset=utf-8";
     std::map<std::string, std::string> headers;
     std::vector<std::uint8_t> body;
-    bool cors = true;  // the API's Access-Control-Allow-* headers; the widget routes leave them out
     void set_text(const std::string& s, const std::string& type = "application/json; charset=utf-8");
 };
+
+// Whether a write or a WebSocket may come from this Origin: none (not a browser), or the host that the
+// browser asked for (Host, or X-Forwarded-Host behind a proxy). Upper and lower case are the same, 80
+// and 443 count as no port, and the scheme is not compared: behind an HTTPS proxy this server sees only
+// HTTP. `null` and anything unreadable are refused.
+bool origin_allowed(const std::string& origin, const std::string& host, const std::string& forwarded_host);
 
 class HttpServer {
 public:
     using Handler = std::function<void(const HttpRequest&, HttpResponse&)>;
     HttpServer() = default;
     ~HttpServer();
-    void start(int port, Handler handler);
+    // any_origin: pages of other sites may use it (CORS), as the NMOS APIs need it.
+    void start(int port, Handler handler, bool any_origin = false);
     void stop();
     void broadcast_text(const std::string& text);
 
@@ -57,10 +63,12 @@ private:
     enum class Conn { Waiting, Receiving, WebSocket, Busy };
     void set_conn(int fd, Conn state);
     bool close_oldest();
+    bool take_large_body(int fd);
     void add_ws(const std::shared_ptr<WsClient>& client);
     void drop_ws(const std::shared_ptr<WsClient>& client);
 
     int port_ = 0;
+    bool any_origin_ = false;
     int listen_fd_ = -1;
     Handler handler_;
     std::atomic<bool> stop_{false};
@@ -73,9 +81,11 @@ private:
         std::uint64_t number = 0;  // counts up; the lowest is the oldest, in Receiving the one silent for longest
         Conn state = Conn::Waiting;
         bool closing = false;
+        bool large_body = false;  // has one of the kMaxLargeBodies places
     };
     std::map<int, ConnInfo> conns_;
     std::uint64_t accepted_ = 0;
+    int large_bodies_ = 0;
     std::mutex ws_mu_;
     std::vector<std::shared_ptr<WsClient>> ws_;
 };

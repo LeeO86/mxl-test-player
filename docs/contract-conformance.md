@@ -102,8 +102,8 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-5, STA-12, EXP-3, RES-5, R
 | NET-4 | met | Lab: internal container network |
 | NET-5 | not applicable | No such listeners |
 | NET-6 | not applicable | No internal listeners |
-| NET-7 | gap | Same origin and WebSocket with `wss`, but the UI needs the root path. The links to the raw NMOS resources in the NMOS tab use `NMOS_PORT` over HTTP |
-| NET-8 | met | 8 MiB chunks |
+| NET-7 | gap | Same origin and WebSocket with `wss`, but the UI needs the root path, and the proxy must pass `Host` or `X-Forwarded-Host` (README "API"). The links to the raw NMOS resources in the NMOS tab use `NMOS_PORT` over HTTP |
+| NET-8 | met | 8 MiB chunks, at most 16 MiB |
 
 ## Health and exit codes
 
@@ -121,7 +121,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-5, STA-12, EXP-3, RES-5, R
 | Requirement | Status | Evidence or reason |
 | --- | --- | --- |
 | SHD-1 | met | `lifecycle.py`, `contract.py` |
-| SHD-2 | met | `MxlSession::remove_own_domain()`; `contract.py` (another id, another domain inside), `flows.py` (a second player with the same settings) |
+| SHD-2 | met | `MxlSession::remove_own_domain()`, only MXL's files (`limits.py`); `contract.py` (another id, another domain inside), `flows.py` (a second player with the same settings) |
 | SHD-3 | met | `stop_children()` ends ffmpeg; not tested by hand in this round |
 | SHD-4 | met | `contract.py`: a registry that never answers, 3 s |
 | SHD-5 | met | Lab: SIGKILL, then start: same ids, new flows. `tests/integration/stale_sender.py` for the registry. After a failed start (exit 75) the domain directory stays until the next clean stop |
@@ -231,7 +231,7 @@ Gaps: CON-1, MXL-4, MXL-9, NMOS-1, NMOS-4, NET-7, HLT-5, STA-12, EXP-3, RES-5, R
 | SEC-2 | met | Lab: all capabilities dropped, `no-new-privileges`, with upload and conversion |
 | SEC-3 | met | Lab: read-only root with a 64 MB `/tmp` |
 | SEC-4 | not applicable | It writes MXL |
-| SEC-5 | met | `flows.py`: names, sizes; chunks of at most 64 MB are held in memory |
+| SEC-5 | met | `flows.py`: names, sizes; `limits.py`: a request of at most 1 MiB or a chunk of at most 16 MiB is held in memory, 8 chunks at once |
 
 ## Resources
 

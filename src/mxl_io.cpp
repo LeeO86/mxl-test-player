@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -136,6 +137,16 @@ void MxlSession::restore_domain() {
     log_warn("MXL domain " + domain_ + " was removed from outside: created again");
 }
 
+bool remove_domain(const std::string& dir) {
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        const auto name = entry.path().filename().string();
+        if (name.ends_with(".mxl-flow") || name.starts_with(".mxl-tmp-") || name == "options.json" || name == "domain_def.json")
+            std::filesystem::remove_all(entry.path(), ec);
+    }
+    return ::rmdir(dir.c_str()) == 0;
+}
+
 void MxlSession::remove_own_domain() {
     if (domain_.empty()) return;
     const auto name = std::filesystem::path(domain_).filename().string();
@@ -162,9 +173,8 @@ void MxlSession::remove_own_domain() {
         log_warn("domain_cleanup_skipped: another process writes a flow in " + domain_);
         return;
     }
-    std::filesystem::remove_all(domain_, ec);
-    if (ec) log_error("failed to remove own domain " + domain_ + ": " + ec.message());
-    else log_info("removed own MXL domain " + domain_);
+    if (remove_domain(domain_)) log_info("removed own MXL domain " + domain_);
+    else log_warn("MXL domain directory " + domain_ + " kept: " + std::strerror(errno));
     domain_.clear();
 }
 
