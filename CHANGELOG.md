@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Changes to know before the update
+
+- **A reverse proxy must pass `Host` or `X-Forwarded-Host` as the browser sent it**, with a port other than 80 and 443. `WEB_PORT` now answers 403 to a change or a WebSocket from a page whose `Origin` is neither of them. Requests without an `Origin` (scripts, probes) work as before.
+- `WEB_PORT` no longer sends CORS headers, so a page of another site cannot read the API. `/widgets` still answers the origins in `WIDGET_FRAME_ANCESTORS`. `NMOS_PORT` keeps CORS.
+- **A request body has at most 1 MiB, an upload chunk 16 MiB** (413 above that; it was 64 MiB for both). The web UI sends chunks of 8 MiB. A script that uploads must use the `chunk_size` of the answer, or at most 16 MiB. 8 chunks are received at once; others wait up to 30 s for their turn, then get 503.
+- `MXL_CLEANUP_ON_EXIT=true` removes only MXL's files from the output domain. When there are other files, they and the directory stay, with a warning in the log.
+
+### Fixes
+
+- Presets and playlists that several clients change at the same time no longer get lost or mixed up.
+- Two uploads of files with the same name could get the same id when another upload ended in between, and mix their chunks.
+
 ## 1.6.0 (2026-12-30)
 
 The Library tab shows how far a video conversion is. No setting changes are needed. Thanks to Nico (@Nico96R) for this contribution.

@@ -18,6 +18,10 @@ namespace mtp {
 std::string ensure_output_domain(const std::string& domain_dir, const std::string& domain_id, std::uint64_t history_duration_ns,
                                  bool id_required = false);
 
+// Removes what MXL and the player put into the domain directory, and the directory itself when it is
+// empty then. Other files stay, a link is removed and not followed. False (errno) when the directory stays.
+bool remove_domain(const std::string& dir);
+
 class MxlSession {
 public:
     MxlSession() = default;

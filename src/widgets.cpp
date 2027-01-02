@@ -33,7 +33,6 @@ bool listed_origin(const std::string& sources, std::string origin) {
 bool widget_path(const std::string& path) { return path == "/widgets" || path.rfind("/widget/", 0) == 0; }
 
 void widget_response(const Config& cfg, const HttpRequest& req, const std::string& page, HttpResponse& res) {
-    res.cors = false;  // not the API's Access-Control-Allow-Origin: *
     auto error = [&](int status, const std::string& message) {
         res.status = status;
         res.set_text(json{{"error", message}}.dump());
